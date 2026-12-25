@@ -1164,7 +1164,7 @@ mod tests {
         let values = [0, 1, u32::MAX, u32::MAX - 1, 1 << 31, (1 << 31) - 1];
         let tokens: Vec<Token> =
             (0..3000).map(|i| Token::new(i % 2, values[i * i % values.len()])).collect();
-        round_trip(&[tokens.clone()], 2, 0, Settings::FAST);
+        round_trip(std::slice::from_ref(&tokens), 2, 0, Settings::FAST);
         round_trip(&[tokens], 2, 0, Settings { configs: 99, ..Settings::SMALL });
     }
 
@@ -1173,7 +1173,7 @@ mod tests {
         let mut seed = 5;
         let row: Vec<u32> = (0..500).map(|_| random(&mut seed) & 0xFFFF).collect();
         let tokens: Vec<Token> = (0..20 * 500).map(|i| Token::new(0, row[i % 500])).collect();
-        assert!(round_trip(&[tokens.clone()], 1, 0, Settings::SMALL) < 1200);
+        assert!(round_trip(std::slice::from_ref(&tokens), 1, 0, Settings::SMALL) < 1200);
         assert!(round_trip(&[tokens], 1, 500, Settings::SMALL) < 1200);
         let zeros = vec![Token::new(0, 0); 100_000];
         assert!(round_trip(&[zeros], 1, 0, Settings::SMALL) < 10);

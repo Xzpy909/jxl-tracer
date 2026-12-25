@@ -269,7 +269,7 @@ impl BlockContexts {
         for (&kind, &quant) in blocks.kinds.iter().zip(&blocks.quant) {
             let kind = i32::from(kind & !super::COVERED);
             let order = Strategy::new(kind).map_or(0, Strategy::order);
-            counts[order * parts + usize::from(threshold.map_or(false, |t| quant > t))] += 1;
+            counts[order * parts + usize::from(threshold.is_some_and(|t| quant > t))] += 1;
         }
         // The most common combinations get contexts of their own, the others share one.
         let clusters = (total / unit.max(1) / 2).clamp(2, 9);
@@ -299,7 +299,7 @@ impl BlockContexts {
 
     fn get(&self, quant: u16, order: usize, c: usize) -> usize {
         let parts = 1 + usize::from(self.threshold.is_some());
-        let fine = usize::from(self.threshold.map_or(false, |t| quant > t));
+        let fine = usize::from(self.threshold.is_some_and(|t| quant > t));
         usize::from(self.map[([1, 0, 2][c] * ORDERS + order) * parts + fine])
     }
 

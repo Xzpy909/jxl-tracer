@@ -198,7 +198,7 @@ impl ImageHeader<'_> {
         !self.small_numbers()
             || w.max(h) > 1 << 18
             || w.saturating_mul(h) > 1 << 28
-            || self.icc.map_or(false, |icc| icc.len() > 1 << 22)
+            || self.icc.is_some_and(|icc| icc.len() > 1 << 22)
     }
 }
 

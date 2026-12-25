@@ -84,7 +84,7 @@ impl Costs {
         Costs {
             distance,
             loss: 1.2 * ratio.powf(0.336_778_07),
-            zeros: 9.308_906 * ratio.powf(0.509_909_27),
+            zeros: 9.308_906 * ratio.powf(0.509_909_3),
             delta: 10.833_273 * ratio.powf(0.367_029_4),
         }
     }

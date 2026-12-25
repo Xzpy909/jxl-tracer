@@ -77,7 +77,7 @@ pub(super) fn analyse(planes: &[Plane; 3], distance: f32, scale: f32, threads: u
     par::for_each(threads, rows, |(by, row): (usize, &mut [f32])| {
         for (bx, out) in row.iter_mut().enumerate() {
             let exponent = exponent(planes, bx * 8, by * 8, smooth[by * bw + bx]);
-            *out = (exponent * 1.442_695).exp2() * mul + add;
+            *out = (exponent * std::f32::consts::LOG2_E).exp2() * mul + add;
         }
     });
     Activity { quant, visibility }
@@ -122,7 +122,7 @@ fn exponent(planes: &[Plane; 3], x: usize, y: usize, detail: f32) -> f32 {
     let v = (detail * 0.800_617_6).max(1e-3);
     let mask = -0.7647
         + 9.470_874 / (v * v + 0.25 * 3.717_963_6)
-        + 17.350_366 / (v + 302.595_88)
+        + 17.350_366 / (v + 302.595_9)
         + 6.794_325 / (v * v + 3.717_963_6);
 
     let row = |c: usize, dy: usize| &planes[c].row(y + dy)[x..][..8];

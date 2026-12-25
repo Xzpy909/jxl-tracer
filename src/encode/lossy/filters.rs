@@ -178,7 +178,7 @@ fn reconstruct(
             }
             next += size;
             let [xs, ys, bs] = &mut values;
-            for (out, factor) in [xs, bs].into_iter().zip(blocks.from_y(x, y)) {
+            for (out, factor) in [xs, bs].into_iter().zip(blocks.predictions(x, y)) {
                 out.iter_mut().zip(ys.iter()).for_each(|(out, y)| *out += y * factor);
             }
             for (c, values) in values.iter_mut().enumerate() {

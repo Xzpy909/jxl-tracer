@@ -27,6 +27,10 @@ pub enum Quality {
     Lossless,
     /// Lossy, with the given distance from the original. 1.0 is hard to tell from the original,
     /// higher numbers give smaller files. The range is from 0.01 to 25.
+    ///
+    /// An alpha channel is kept exactly, except that floating point numbers are rounded to 16
+    /// bits. Pixels that are fully transparent get another colour, unless
+    /// [`EncodeOptions::premultiplied_alpha`] is set.
     Distance(f32),
 }
 
@@ -39,7 +43,8 @@ pub enum Effort {
     /// A good compromise.
     #[default]
     Balanced,
-    /// Several times slower than `Balanced`, with slightly smaller files.
+    /// Slightly smaller files. This takes several times as long as `Balanced` for lossless
+    /// images, and about as long for lossy ones.
     Best,
 }
 

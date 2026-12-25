@@ -1,4 +1,4 @@
-//! A JPEG XL decoder written in safe Rust, without dependencies.
+//! A JPEG XL decoder and encoder written in safe Rust, without dependencies.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -12,6 +12,18 @@
 //! ```
 //!
 //! Animations can be decoded one frame at a time with a [`Decoder`].
+//!
+//! [`encode()`] makes lossless and lossy files, and an [`Encoder`] makes animations:
+//!
+//! ```
+//! use jxl_tracer::{encode, EncodeOptions, Layout};
+//!
+//! let (width, height) = (64, 48);
+//! let rgb = vec![200u8; width * height * 3];
+//! let lossless = encode(width, height, Layout::Rgb, &rgb, &EncodeOptions::lossless())?;
+//! let lossy = encode(width, height, Layout::Rgb, &rgb, &EncodeOptions::lossy(1.0))?;
+//! # Ok::<(), jxl_tracer::Error>(())
+//! ```
 //!
 //! # Colours
 //!

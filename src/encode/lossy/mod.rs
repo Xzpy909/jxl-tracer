@@ -97,7 +97,7 @@ impl Blocks {
     }
 
     /// Factors for predicting X and B in a block.
-    fn from_y(&self, x: usize, y: usize) -> [f32; 2] {
+    fn predictions(&self, x: usize, y: usize) -> [f32; 2] {
         let tile = y / TILE * self.tiles_per_row() + x / TILE;
         [f32::from(self.x_from_y[tile]) / 84.0, 1.0 + f32::from(self.b_from_y[tile]) / 84.0]
     }
@@ -354,7 +354,7 @@ fn quantise(
             (0..3).for_each(|c| store_means(c, &coefficients[c]));
             let mut quant = i32::from(shared.quant[y * shared.w + x]);
             let parts = out.each_mut().map(|out| &mut out[next..next + size]);
-            let from_y = shared.from_y(x, y);
+            let from_y = shared.predictions(x, y);
             block_quantiser.quantise(strategy, &mut quant, from_y, &mut coefficients, parts);
             next += size;
             quants.push(quant as u16);
