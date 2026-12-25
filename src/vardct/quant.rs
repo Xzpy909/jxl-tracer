@@ -7,7 +7,7 @@ use crate::modular;
 use crate::tables::*;
 use std::sync::OnceLock;
 
-pub(super) const TABLES: usize = 17;
+pub(crate) const TABLES: usize = 17;
 const SMALLEST: f32 = 1e-8;
 const MAX_BANDS: usize = 17;
 
@@ -301,14 +301,14 @@ fn afv_table(weights: &[f32; 9], table_4x8: &[f32], table_4x4: &[f32]) -> Result
 }
 
 /// The tables that apply to a frame.
-pub(super) struct QuantTables {
+pub(crate) struct QuantTables {
     /// Tables that the file defines.
     custom: Vec<Option<Vec<f32>>>,
 }
 
 impl QuantTables {
     /// `first_stream` is the number of the Modular stream of the first table.
-    pub(super) fn parse(
+    pub(crate) fn parse(
         br: &mut BitReader,
         first_stream: usize,
         tree: Option<&modular::Tree>,
@@ -328,8 +328,13 @@ impl QuantTables {
         Ok(QuantTables { custom })
     }
 
+    /// The tables that apply if the file doesn't define any.
+    pub(crate) fn library() -> Self {
+        QuantTables { custom: vec![None; TABLES] }
+    }
+
     /// Factors for all coefficients of channel 0, then of 1, then of 2.
-    pub(super) fn get(&self, strategy: Strategy) -> &[f32] {
+    pub(crate) fn get(&self, strategy: Strategy) -> &[f32] {
         static LIBRARY: [OnceLock<Vec<f32>>; TABLES] = [const { OnceLock::new() }; TABLES];
         let table = strategy.quant_table();
         self.custom[table].as_deref().unwrap_or_else(|| {

@@ -6,17 +6,17 @@ use std::f64::consts::{PI, SQRT_2};
 use std::sync::OnceLock;
 
 /// The largest number of coefficients of a block.
-pub(super) const MAX_BLOCK: usize = 256 * 256;
+pub(crate) const MAX_BLOCK: usize = 256 * 256;
 
 /// Buffers for the transforms.
-pub(super) struct Scratch {
+pub(crate) struct Scratch {
     block: Vec<f32>,
     lanes: Vec<[f32; 8]>,
     small: Vec<[f32; 4]>,
 }
 
 impl Scratch {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Scratch {
             block: vec![0.0; MAX_BLOCK],
             lanes: vec![[0.0; 8]; 256 * 3],
@@ -26,7 +26,7 @@ impl Scratch {
 }
 
 /// `1 / (2 cos((i + 0.5) pi / n))` for `n = 2^(k + 1)`.
-fn multipliers(n: usize) -> &'static [f32] {
+pub(crate) fn multipliers(n: usize) -> &'static [f32] {
     static TABLES: OnceLock<Vec<Vec<f32>>> = OnceLock::new();
     let tables = TABLES.get_or_init(|| {
         (0..8)
@@ -108,7 +108,7 @@ fn idct_columns_by<const L: usize>(block: &mut [f32], width: usize, lanes: &mut 
     }
 }
 
-fn transpose(from: &[f32], width: usize, to: &mut [f32]) {
+pub(crate) fn transpose(from: &[f32], width: usize, to: &mut [f32]) {
     let height = from.len() / width;
     // Small tiles keep the memory accesses local.
     for y0 in (0..height).step_by(8) {
@@ -141,7 +141,7 @@ fn idct_2d(block: &mut [f32], rows: usize, cols: usize, scratch: &mut Scratch) {
 }
 
 /// Fills in the lowest frequencies of a block. `lf` holds one value per 8x8 block, row by row.
-pub(super) fn lowest_frequencies(strategy: Strategy, lf: &mut [f32], out: &mut [f32]) {
+pub(crate) fn lowest_frequencies(strategy: Strategy, lf: &mut [f32], out: &mut [f32]) {
     let (cols, rows) = strategy.size();
     if rows * cols == 1 {
         out[0] = lf[0];
@@ -192,9 +192,9 @@ fn lf_matrix(n: usize) -> Vec<f32> {
 }
 
 /// Where the samples of a block go.
-pub(super) struct Target<'a, 'b> {
-    pub(super) rows: &'a mut [&'b mut [f32]],
-    pub(super) x: usize,
+pub(crate) struct Target<'a, 'b> {
+    pub(crate) rows: &'a mut [&'b mut [f32]],
+    pub(crate) x: usize,
 }
 
 impl Target<'_, '_> {
@@ -212,7 +212,7 @@ fn hadamard(c: &[f32]) -> [f32; 4] {
 }
 
 /// Turns coefficients into samples. The coefficients get overwritten.
-pub(super) fn to_samples(
+pub(crate) fn to_samples(
     strategy: Strategy,
     c: &mut [f32],
     mut target: Target,

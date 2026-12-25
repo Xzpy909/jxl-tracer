@@ -1,8 +1,8 @@
 //! The VarDCT mode: blocks of various sizes, transformed and quantised.
 
-mod dct;
-mod quant;
-mod strategy;
+pub(crate) mod dct;
+pub(crate) mod quant;
+pub(crate) mod strategy;
 
 use crate::bits::{ceil_log2, unpack_signed, BitReader, Dist};
 use crate::entropy::{parse_context_map, read_permutation, Code, Reader, PERMUTATION_CONTEXTS};
@@ -18,11 +18,11 @@ use Dist::{Bits, Val};
 
 pub(crate) const QUANT_TABLES: usize = quant::TABLES;
 /// Side of a group in blocks.
-const GROUP: usize = 32;
+pub(crate) const GROUP: usize = 32;
 /// Contexts for the number of nonzero coefficients, for each block context.
-const NONZERO_CONTEXTS: usize = 37;
+pub(crate) const NONZERO_CONTEXTS: usize = 37;
 /// Contexts for coefficients, for each block context.
-const COEFF_CONTEXTS: usize = 458;
+pub(crate) const COEFF_CONTEXTS: usize = 458;
 /// Marks blocks that are covered by a transform which starts elsewhere.
 const COVERED: u8 = 0x80;
 const UNSET: u8 = 0xFF;
@@ -328,17 +328,22 @@ impl LfGroup {
         out: &mut [f32],
         stride: usize,
     ) {
-        const INV_SIGMA: f32 = -1.171_572_9;
         for y in 0..self.h {
             for x in 0..self.w {
                 let at = y * self.w + x;
-                let strength = filter.epf_quant_mul * global.inv_scale
-                    / (f32::from(self.quant[at]) * INV_SIGMA);
-                let sigma = strength * filter.epf_sharp_lut[self.sharpness[at] as usize];
-                out[(self.y0 + y) * stride + self.x0 + x] = 1.0 / sigma.min(-1e-4);
+                let step = global.inv_scale / f32::from(self.quant[at]);
+                out[(self.y0 + y) * stride + self.x0 + x] =
+                    inverse_sigma(filter, step, self.sharpness[at]);
             }
         }
     }
+}
+
+/// The reciprocal of the edge preserving filter's strength for a block; always negative.
+pub(crate) fn inverse_sigma(filter: &LoopFilter, step: f32, sharpness: u8) -> f32 {
+    const INV_SIGMA: f32 = -1.171_572_9;
+    let strength = filter.epf_quant_mul * step / INV_SIGMA;
+    1.0 / (strength * filter.epf_sharp_lut[usize::from(sharpness)]).min(-1e-4)
 }
 
 /// One sample per block and channel.
@@ -374,7 +379,8 @@ impl LfImage {
     }
 }
 
-fn smooth<const N: usize>(planes: [&mut Vec<f32>; N], width: usize, steps: [f32; N]) {
+/// Smooths low frequencies where the difference could be due to quantisation.
+pub(crate) fn smooth<const N: usize>(planes: [&mut Vec<f32>; N], width: usize, steps: [f32; N]) {
     const SIDE: f32 = 0.203_451_4;
     const CORNER: f32 = 0.033_482_92;
     const CENTRE: f32 = 1.0 - 4.0 * (SIDE + CORNER);

@@ -44,7 +44,7 @@ impl Plane {
     }
 
     /// Copies the plane and adds a border that mirrors its content.
-    fn padded(&self, border: usize) -> Plane {
+    pub(crate) fn padded(&self, border: usize) -> Plane {
         let mut out = Plane {
             w: self.w + 2 * border,
             h: self.h + 2 * border,
@@ -66,7 +66,7 @@ impl Plane {
     }
 
     /// Splits the plane into tasks of several rows, along with the index of their first row.
-    fn tasks(&mut self) -> impl Iterator<Item = (usize, &mut [f32])> {
+    pub(crate) fn tasks(&mut self) -> impl Iterator<Item = (usize, &mut [f32])> {
         let chunk = (self.w * ROWS_PER_TASK).max(1);
         self.data.chunks_mut(chunk).enumerate().map(|(i, rows)| (i * ROWS_PER_TASK, rows))
     }

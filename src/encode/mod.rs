@@ -6,6 +6,7 @@ mod headers;
 mod icc;
 mod input;
 mod lossless;
+mod lossy;
 mod lz77;
 mod modular;
 
@@ -255,7 +256,7 @@ impl Encoder {
             self.previous = Some(Previous::new(samples));
         }
         let pixels = Pixels { samples, width: self.width, channels, region };
-        let header = FrameHeader {
+        let mut header = FrameHeader {
             modular: true,
             xyb: false,
             alpha: self.layout.has_alpha(),
@@ -275,7 +276,20 @@ impl Encoder {
                 let sections = lossless::sections(&pixels, &settings, self.options.threads);
                 Frame { header, sections }
             }
-            Quality::Distance(_) => return Err(Error::Unsupported("lossy encoding")),
+            Quality::Distance(distance) => {
+                let icc = self.options.icc.as_deref();
+                let brightest = self.options.tone_mapping.intensity_target;
+                let settings = lossy::Settings {
+                    distance,
+                    effort: self.options.effort,
+                    threads: self.options.threads,
+                    color: &lossy::ToXyb::new(&self.options.color, icc, brightest)?,
+                    largest: (1u32 << depth.bits.min(16)) - 1,
+                    hide_transparent: !self.options.premultiplied_alpha,
+                };
+                let sections = lossy::sections(&pixels, &settings, &mut header);
+                Frame { header, sections }
+            }
         });
         Ok(())
     }

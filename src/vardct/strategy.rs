@@ -3,10 +3,10 @@
 use std::sync::OnceLock;
 
 /// Number of different coefficient orders.
-pub(super) const ORDERS: usize = 13;
+pub(crate) const ORDERS: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Strategy(u8);
+pub(crate) struct Strategy(u8);
 
 /// Width and height in blocks, coefficient order, quantisation table.
 const PROPERTIES: [(u8, u8, u8, u8); 27] = [
@@ -40,25 +40,25 @@ const PROPERTIES: [(u8, u8, u8, u8); 27] = [
 ];
 
 impl Strategy {
-    pub(super) fn new(index: i32) -> Option<Self> {
+    pub(crate) fn new(index: i32) -> Option<Self> {
         (0..PROPERTIES.len() as i32).contains(&index).then_some(Strategy(index as u8))
     }
 
-    pub(super) fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self.0 as usize
     }
 
     /// Width and height in blocks.
-    pub(super) fn size(self) -> (usize, usize) {
+    pub(crate) fn size(self) -> (usize, usize) {
         let (w, h, ..) = PROPERTIES[self.index()];
         (w as usize, h as usize)
     }
 
-    pub(super) fn order(self) -> usize {
+    pub(crate) fn order(self) -> usize {
         PROPERTIES[self.index()].2 as usize
     }
 
-    pub(super) fn quant_table(self) -> usize {
+    pub(crate) fn quant_table(self) -> usize {
         PROPERTIES[self.index()].3 as usize
     }
 }
@@ -72,7 +72,7 @@ fn order_size(order: usize) -> (usize, usize) {
 
 /// The coefficient order that applies unless the file changes it: a zigzag, but with the
 /// coefficients that come from the low frequency image first.
-pub(super) fn natural_order(order: usize) -> &'static [u16] {
+pub(crate) fn natural_order(order: usize) -> &'static [u16] {
     static ORDER_TABLES: [OnceLock<Vec<u16>>; ORDERS] = [const { OnceLock::new() }; ORDERS];
     ORDER_TABLES[order].get_or_init(|| {
         let (short, long) = order_size(order);
