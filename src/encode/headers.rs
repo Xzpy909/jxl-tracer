@@ -188,7 +188,8 @@ impl ImageHeader<'_> {
     /// Whether 16 bits are enough for the Modular mode.
     fn small_numbers(&self) -> bool {
         let is_small = |depth: BitDepth| depth.bits <= 12;
-        (self.xyb || is_small(self.bit_depth)) && self.alpha.map_or(true, |(depth, _)| is_small(depth))
+        (self.xyb || is_small(self.bit_depth))
+            && self.alpha.map_or(true, |(depth, _)| is_small(depth))
     }
 
     /// Whether the image exceeds the limits that every decoder has to support.

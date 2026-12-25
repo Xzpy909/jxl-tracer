@@ -24,8 +24,16 @@ pub(crate) struct Choices<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Node {
     /// Goes to `greater` if the property is larger than `value`, else to `other`.
-    Split { property: u16, value: i32, greater: u32, other: u32 },
-    Leaf { context: u32, predictor: u8 },
+    Split {
+        property: u16,
+        value: i32,
+        greater: u32,
+        other: u32,
+    },
+    Leaf {
+        context: u32,
+        predictor: u8,
+    },
 }
 
 /// A prediction tree; nodes are in the order in which they get written.
@@ -45,16 +53,6 @@ pub(crate) enum Branch {
 impl Branch {
     pub(crate) fn split(property: u16, value: i32, greater: Branch, other: Branch) -> Self {
         Branch::Split { property, value, greater: Box::new(greater), other: Box::new(other) }
-    }
-
-    /// A tree that divides the values of a property at each of the sorted `values`.
-    pub(crate) fn ranges(property: u16, values: &[i32], predictor: u8) -> Self {
-        if values.is_empty() {
-            return Branch::Leaf { predictor };
-        }
-        let (low, high) = values.split_at(values.len() / 2);
-        let greater = Self::ranges(property, &high[1..], predictor);
-        Self::split(property, high[0], greater, Self::ranges(property, low, predictor))
     }
 }
 

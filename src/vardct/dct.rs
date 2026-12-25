@@ -40,6 +40,12 @@ pub(crate) fn multipliers(n: usize) -> &'static [f32] {
     &tables[n.trailing_zeros() as usize - 1]
 }
 
+/// `multipliers(4)`
+#[inline(always)]
+pub(crate) fn multipliers_4() -> [f32; 2] {
+    [0.541_196_1, 1.306_563]
+}
+
 /// One-dimensional inverse DCT of several signals at once.
 fn idct<const L: usize>(data: &mut [[f32; L]], tmp: &mut [[f32; L]]) {
     let n = data.len();
@@ -51,6 +57,16 @@ fn idct<const L: usize>(data: &mut [[f32; L]], tmp: &mut [[f32; L]]) {
             let (a, b) = (data[0][l], data[1][l]);
             data[0][l] = a + b;
             data[1][l] = a - b;
+        }
+        return;
+    }
+    if let [a, b, c, d] = data {
+        let muls = multipliers_4();
+        for l in 0..L {
+            let (x, y) = (a[l] + c[l], a[l] - c[l]);
+            let (first, sum) = (b[l] * SQRT_2 as f32, d[l] + b[l]);
+            let (u, v) = ((first + sum) * muls[0], (first - sum) * muls[1]);
+            (a[l], b[l], c[l], d[l]) = (x + u, y + v, y - v, x - u);
         }
         return;
     }
@@ -110,13 +126,26 @@ fn idct_columns_by<const L: usize>(block: &mut [f32], width: usize, lanes: &mut 
 
 pub(crate) fn transpose(from: &[f32], width: usize, to: &mut [f32]) {
     let height = from.len() / width;
+    if width % 8 != 0 || height % 8 != 0 {
+        for (y, row) in from.chunks_exact(width).enumerate() {
+            for (x, &value) in row.iter().enumerate() {
+                to[x * height + y] = value;
+            }
+        }
+        return;
+    }
     // Small tiles keep the memory accesses local.
-    for y0 in (0..height).step_by(8) {
-        for x0 in (0..width).step_by(8) {
-            for y in y0..height.min(y0 + 8) {
-                for x in x0..width.min(x0 + 8) {
-                    to[x * height + y] = from[y * width + x];
-                }
+    for (y0, rows) in from.chunks_exact(width * 8).enumerate() {
+        for x0 in 0..width / 8 {
+            let tile: [[f32; 8]; 8] = std::array::from_fn(|y| {
+                let mut row = [0.0; 8];
+                row.copy_from_slice(&rows[y * width + x0 * 8..][..8]);
+                row
+            });
+            let out = &mut to[x0 * 8 * height + y0 * 8..][..7 * height + 8];
+            for (x, out) in out.chunks_mut(height).enumerate() {
+                let row: [f32; 8] = std::array::from_fn(|y| tile[y][x & 7]);
+                out[..8].copy_from_slice(&row);
             }
         }
     }

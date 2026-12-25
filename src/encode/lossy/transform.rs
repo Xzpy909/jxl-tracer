@@ -1,7 +1,7 @@
 //! Transforms from samples to coefficients: the inverse of `vardct::dct`.
 
 use crate::tables::AFV_BASIS;
-use crate::vardct::dct::{multipliers, transpose};
+use crate::vardct::dct::{multipliers, multipliers_4, transpose};
 use crate::vardct::strategy::Strategy;
 use std::f64::consts::{PI, SQRT_2};
 use std::sync::OnceLock;
@@ -37,6 +37,19 @@ fn dct<const L: usize>(data: &mut [[f32; L]], tmp: &mut [[f32; L]]) {
             let (a, b) = (data[0][l], data[1][l]);
             data[0][l] = a + b;
             data[1][l] = a - b;
+        }
+        return;
+    }
+    if let [a, b, c, d] = data {
+        let muls = multipliers_4();
+        for l in 0..L {
+            let (x, u) = (a[l] + d[l], (a[l] - d[l]) * muls[0]);
+            let (y, v) = (b[l] + c[l], (b[l] - c[l]) * muls[1]);
+            let (sum, difference) = (u + v, u - v);
+            a[l] = x + y;
+            b[l] = sum * SQRT_2 as f32 + difference;
+            c[l] = x - y;
+            d[l] = difference;
         }
         return;
     }

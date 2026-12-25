@@ -3,7 +3,7 @@
 //! The model and its constants come from libjxl's `enc_adaptive_quantization.cc`.
 
 use crate::par;
-use crate::render::{tasks3, Plane};
+use crate::render::Plane;
 
 /// `ln(2)`
 const LN2: f32 = std::f32::consts::LN_2;
@@ -182,8 +182,7 @@ pub(super) fn blur(planes: &mut [Plane], kernel: &Kernel, threads: usize) {
         let tasks = plane.tasks().collect();
         par::for_each(threads, tasks, |(y0, rows): (usize, &mut [f32])| {
             for (i, out) in rows.chunks_exact_mut(w).enumerate() {
-                let [a, b, c, d, e] =
-                    std::array::from_fn(|k| &input.row(y0 + i + k)[..w + 4]);
+                let [a, b, c, d, e] = std::array::from_fn(|k| &input.row(y0 + i + k)[..w + 4]);
                 for (x, out) in out.iter_mut().enumerate() {
                     let sides = b[x + 2] + d[x + 2] + c[x + 1] + c[x + 3];
                     let corners = b[x + 1] + b[x + 3] + d[x + 1] + d[x + 3];
@@ -211,8 +210,7 @@ pub(super) fn blur(planes: &mut [Plane], kernel: &Kernel, threads: usize) {
 
 /// Sharpens the image such that the blur of the decoder restores it.
 pub(super) fn sharpen(planes: &mut [Plane; 3], threads: usize) {
-    let weights =
-        [-0.094_958_16, -0.041_031_725, 0.013_710_005, 0.006_510_206, -0.001_478_906_3];
+    let weights = [-0.094_958_16, -0.041_031_725, 0.013_710_005, 0.006_510_206, -0.001_478_906_3];
     blur(planes, &Kernel::new(weights), threads);
 }
 
@@ -242,7 +240,8 @@ pub(super) fn chroma_detail(planes: &[Plane; 3], threads: usize) -> (u32, u32) {
     let (dx, db, exposed) = parts
         .into_iter()
         .fold((0.0f32, 0.0f32, 0.0f32), |a, b| (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2)));
-    let steps = |value: f32, limits: [f32; 3]| limits.iter().filter(|&&l| value >= l).count() as u32;
+    let steps =
+        |value: f32, limits: [f32; 3]| limits.iter().filter(|&&l| value >= l).count() as u32;
     let x = steps(dx, [0.015, 0.022, 0.026]);
     let add = u32::from(exposed >= 0.13);
     let b = match steps(db, [0.28, 0.33, 0.38]) {

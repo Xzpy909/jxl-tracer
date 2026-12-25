@@ -190,8 +190,7 @@ impl Encoder {
         {
             return wrong("tone mapping");
         }
-        options.color.space =
-            if layout.has_color() { ColorSpace::Rgb } else { ColorSpace::Gray };
+        options.color.space = if layout.has_color() { ColorSpace::Rgb } else { ColorSpace::Gray };
         if let Some(icc) = &options.icc {
             let space: &[u8] = if layout.has_color() { b"RGB " } else { b"GRAY" };
             if icc.len() > 1 << 28 || icc.get(16..20) != Some(space) {
@@ -218,14 +217,12 @@ impl Encoder {
     /// Adds a frame that is shown for `duration` ticks, at least 1. All frames need the same type
     /// of samples. Without [`EncodeOptions::animation`] there can only be one frame, and the
     /// duration is ignored.
-    pub fn add_frame<'a>(
-        &mut self,
-        samples: impl Into<Samples<'a>>,
-        duration: u32,
-    ) -> Result<()> {
+    pub fn add_frame<'a>(&mut self, samples: impl Into<Samples<'a>>, duration: u32) -> Result<()> {
         let samples = samples.into();
         let channels = self.layout.channels();
-        if Some(samples.len()) != self.width.checked_mul(self.height).and_then(|n| n.checked_mul(channels)) {
+        if Some(samples.len())
+            != self.width.checked_mul(self.height).and_then(|n| n.checked_mul(channels))
+        {
             return wrong("the number of samples does not fit the size");
         }
         let animated = self.options.animation.is_some();

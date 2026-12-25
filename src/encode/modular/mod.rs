@@ -8,14 +8,12 @@ use super::entropy::{self, Token};
 use crate::bits::Dist;
 use crate::encode::bits::pack_signed;
 use crate::modular::predict::{
-    clamped_gradient, predict, Neighbours, Weighted, WeightedParams, 
-    PREDICTOR_WEIGHTED, PREDICTOR_ZERO,
+    clamped_gradient, predict, Neighbours, Weighted, WeightedParams, PREDICTOR_WEIGHTED,
+    PREDICTOR_ZERO,
 };
 use crate::modular::{Channel, BASE_PROPERTIES, PROPERTY_GRADIENT, PROPERTY_WEIGHTED};
 use transform::Transform;
-use tree::{Choices, Node, Samples};
-
-pub(crate) use tree::{Branch, Tree};
+use tree::{Branch, Choices, Node, Samples, Tree};
 
 /// How much work to put into making the data small.
 #[derive(Clone, Copy, Debug)]
@@ -88,8 +86,9 @@ pub(crate) fn write(
     let mut properties = settings.properties.to_vec();
     if settings.references > 0 && channels.len() > palettes + 1 {
         let references = settings.references.min(channels.len() - palettes - 1);
-        properties
-            .extend((0..references).flat_map(|i| [3, 1].map(|k| (BASE_PROPERTIES + 4 * i + k) as u16)));
+        properties.extend(
+            (0..references).flat_map(|i| [3, 1].map(|k| (BASE_PROPERTIES + 4 * i + k) as u16)),
+        );
     }
     choices.properties = &properties;
 
@@ -107,31 +106,6 @@ pub(crate) fn write(
     let tree = Tree::new(&source.learn(choices, settings.samples));
     write_header(params, &transforms, out);
     source.write(&tree, settings.entropy, out);
-}
-
-/// Writes channels with a known tree and without transforms.
-pub(crate) fn write_with_tree(
-    channels: &[Channel],
-    tree: &Tree,
-    settings: entropy::Settings,
-    out: &mut BitWriter,
-) {
-    write_header(0, &[], out);
-    if channels.iter().all(Channel::is_empty) {
-        return;
-    }
-    let is_weighted = |node: &Node| {
-        matches!(
-            node,
-            Node::Split { property: PROPERTY_WEIGHTED, .. }
-                | Node::Leaf { predictor: PREDICTOR_WEIGHTED, .. }
-        )
-    };
-    let mut weighted = Vec::new();
-    if tree.nodes.iter().any(is_weighted) {
-        weighted = channels.iter().map(|c| weighted_predictions(c, 0)).collect();
-    }
-    Source { channels, weighted: &weighted }.write(tree, settings, out);
 }
 
 /// Applies the transforms that seem to be useful.

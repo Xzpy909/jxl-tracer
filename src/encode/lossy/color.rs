@@ -173,7 +173,8 @@ impl ToXyb {
         };
         let has_color = pixels.channels > 2;
         par::for_each(threads, tasks3(&mut planes), |(y0, [xs, ys, bs])| {
-            let rows = xs.chunks_exact_mut(w).zip(ys.chunks_exact_mut(w)).zip(bs.chunks_exact_mut(w));
+            let rows =
+                xs.chunks_exact_mut(w).zip(ys.chunks_exact_mut(w)).zip(bs.chunks_exact_mut(w));
             for (y, ((xs, ys), bs)) in (y0..region.h).zip(rows) {
                 let start = (region.y + y) * pixels.width + region.x;
                 for x in 0..region.w {
@@ -188,8 +189,8 @@ impl ToXyb {
                         let ratio = if sum > 0.0 { sum.powf(exponent) } else { 0.0 };
                         rgb = rgb.map(|v| v * ratio);
                     }
-                    let [l, m, s] =
-                        apply(&self.matrix, rgb).map(|v| (v + OPSIN_BIAS).max(0.0).cbrt() - bias_root);
+                    let [l, m, s] = apply(&self.matrix, rgb)
+                        .map(|v| (v + OPSIN_BIAS).max(0.0).cbrt() - bias_root);
                     xs[x] = 0.5 * (l - m);
                     ys[x] = 0.5 * (l + m);
                     bs[x] = s;

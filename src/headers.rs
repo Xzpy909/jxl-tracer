@@ -449,16 +449,7 @@ impl LoopFilter {
     pub(crate) const DEFAULT: Self = LoopFilter {
         gaborish: Some([[1.1 * 0.104_699_57, 1.1 * 0.055_680_54]; 3]),
         epf_iterations: 2,
-        epf_sharp_lut: [
-            0.0,
-            1.0 / 7.0,
-            2.0 / 7.0,
-            3.0 / 7.0,
-            4.0 / 7.0,
-            5.0 / 7.0,
-            6.0 / 7.0,
-            1.0,
-        ],
+        epf_sharp_lut: [0.0, 1.0 / 7.0, 2.0 / 7.0, 3.0 / 7.0, 4.0 / 7.0, 5.0 / 7.0, 6.0 / 7.0, 1.0],
         epf_channel_scale: [40.0, 5.0, 3.5],
         epf_quant_mul: 0.46,
         epf_pass0_sigma_scale: 0.9,

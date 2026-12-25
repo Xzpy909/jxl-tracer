@@ -22,14 +22,21 @@ const CUSTOM_ORDERS: usize = 7;
 /// How to encode the low frequencies.
 const LF: Settings = Settings {
     predictors: &[6],
-    properties: &[0, 15],
-    references: 0,
+    properties: &[0, 15, 9, 10, 11, 12, 13, 2, 3],
+    references: 1,
     threshold: 60.0,
     samples: 1 << 18,
     rcts: &[],
     palette: 0,
     weighted_params: 1,
     entropy: entropy::Settings { configs: 7, lz77_chain: 0, thorough: true },
+};
+
+/// Another way, which is better for images with few details.
+const LF_ALTERNATIVE: Settings = Settings {
+    predictors: &[6, 5, 0, 1, 2, 4],
+    entropy: entropy::Settings { configs: 22, lz77_chain: 0, thorough: true },
+    ..LF
 };
 
 /// How to encode what is known about the blocks.
@@ -83,7 +90,7 @@ pub(super) fn sections(
     let lf = par::map(threads, blocks.count(LF_GROUP), |index| {
         let mut out = BitWriter::default();
         let area = blocks.part(index, LF_GROUP);
-        write_lf(blocks, area, quantiser, &mut out);
+        write_lf(blocks, area, quantiser, effort, &mut out);
         write_metadata(blocks, area, &mut out);
         out
     });
@@ -99,7 +106,11 @@ pub(super) fn sections(
         tokenise(blocks, blocks.group(index), &coefficients[index], &contexts, &orders)
     });
     let settings = entropy::Settings {
-        configs: if effort == Effort::Fast { 1 } else { 7 },
+        configs: match effort {
+            Effort::Fast => 1,
+            Effort::Balanced => 7,
+            Effort::Best => 22,
+        },
         lz77_chain: 0,
         thorough: effort != Effort::Fast,
     };
@@ -135,7 +146,13 @@ fn crop(channel: &Channel, x: usize, y: usize, side: usize) -> Channel {
 }
 
 /// Quantises and writes the averages of the blocks.
-fn write_lf(blocks: &Blocks, area: Region, quantiser: &Quantiser, out: &mut BitWriter) {
+fn write_lf(
+    blocks: &Blocks,
+    area: Region,
+    quantiser: &Quantiser,
+    effort: Effort,
+    out: &mut BitWriter,
+) {
     // Numbers with more bits than usual could be too much for some decoders.
     let precision = u32::from(quantiser.scale() * (quantiser.lf as f32) < 30.0);
     out.write(2, u64::from(precision));
@@ -176,7 +193,16 @@ fn write_lf(blocks: &Blocks, area: Region, quantiser: &Quantiser, out: &mut BitW
         }
         channels.push(channel);
     }
-    modular::write(channels, 0, &LF, out);
+    if effort == Effort::Best {
+        let [a, b] = [LF, LF_ALTERNATIVE].map(|settings| {
+            let mut out = BitWriter::default();
+            modular::write(channels.clone(), 0, &settings, &mut out);
+            out
+        });
+        out.append(if a.len() <= b.len() { &a } else { &b });
+    } else {
+        modular::write(channels, 0, &LF, out);
+    }
 }
 
 /// Writes transforms, quantisation, predictions of colours and filter strengths.

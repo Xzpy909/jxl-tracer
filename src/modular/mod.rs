@@ -304,10 +304,7 @@ pub(crate) fn decode(
     global_tree: Option<&Tree>,
 ) -> Result<GroupHeader> {
     if image.channels.is_empty() {
-        return Ok(GroupHeader {
-            weighted: WeightedParams::DEFAULT,
-            transforms: Vec::new(),
-        });
+        return Ok(GroupHeader { weighted: WeightedParams::DEFAULT, transforms: Vec::new() });
     }
     let use_global_tree = br.bool();
     let weighted = WeightedParams::parse(br);

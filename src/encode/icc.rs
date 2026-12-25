@@ -75,7 +75,8 @@ fn predict(profile: &[u8]) -> Vec<u8> {
             } else if kind == b"mluc" {
                 // Text with 16 bits per character, up to the next element
                 let next = (pos + 4..size.saturating_sub(8)).step_by(4).find(|&i| {
-                    TYPES.iter().any(|t| **t == profile[i..i + 4]) && profile[i + 4..i + 8] == [0; 4]
+                    TYPES.iter().any(|t| **t == profile[i..i + 4])
+                        && profile[i + 4..i + 8] == [0; 4]
                 });
                 let end = next.unwrap_or(size);
                 commands.push(2);
@@ -206,8 +207,7 @@ mod tests {
         let mut start = HEADER_SIZE + 4 + 12 * (elements.len() + 2);
         let mut content = Vec::new();
         for (tag, element) in elements {
-            let tags: &[&[u8]] =
-                if tag == b"rTRC" { &[b"rTRC", b"gTRC", b"bTRC"] } else { &[tag] };
+            let tags: &[&[u8]] = if tag == b"rTRC" { &[b"rTRC", b"gTRC", b"bTRC"] } else { &[tag] };
             for tag in tags {
                 out.extend_from_slice(tag);
                 out.extend((start as u32).to_be_bytes());

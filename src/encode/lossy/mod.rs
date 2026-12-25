@@ -18,7 +18,6 @@ use super::Effort;
 use crate::modular::Channel;
 use crate::par;
 use crate::render::Plane;
-use crate::vardct::dct::to_samples;
 use crate::vardct::strategy::Strategy;
 use crate::vardct::GROUP;
 use blocks::{Chooser, Search, Tables, COVERED, TILE};
@@ -155,7 +154,8 @@ pub(super) fn sections(
     header.x_qm_scale = (3 + coarser).max(2 + x_detail);
     header.b_qm_scale = 2 + b_detail;
     header.gaborish = distance > 0.5;
-    header.epf_iterations = [0.7, 1.5, 4.0].iter().filter(|&&limit| distance >= limit).count() as u32;
+    header.epf_iterations =
+        [0.7, 1.5, 4.0].iter().filter(|&&limit| distance >= limit).count() as u32;
     let channel_scale = [header.x_qm_scale, 2, header.b_qm_scale];
     let quantiser =
         Quantiser::new(distance, channel_scale.map(|scale| 1.25f32.powi(scale as i32 - 2)));
@@ -163,8 +163,7 @@ pub(super) fn sections(
     // Without the blur, the quantisation has to be finer.
     let quant_distance = if header.gaborish { distance } else { distance * 0.62 };
     let activity = activity::analyse(&planes, quant_distance, 0.765 / quant_distance, threads);
-    let choose_sharpness =
-        header.epf_iterations > 0 && effort != Effort::Fast;
+    let choose_sharpness = header.epf_iterations > 0 && effort != Effort::Fast;
     let original = choose_sharpness.then(|| planes.clone());
     if header.gaborish {
         activity::sharpen(&mut planes, threads);
@@ -173,7 +172,8 @@ pub(super) fn sections(
     let tables = Tables::new();
     let search = match effort {
         Effort::Fast => Search::Small,
-        _ => Search::Full,
+        Effort::Balanced => Search::Full,
+        Effort::Best => Search::Thorough,
     };
     let input = blocks::Input {
         planes: &planes,
@@ -246,10 +246,9 @@ fn divide(
         let mut correlator = correlation::Correlator::new(input);
         for tx in 0..tiles.0 {
             let (x0, y0) = (tx * TILE, ty * TILE);
-            let area =
-                Region { x: x0, y: y0, w: TILE.min(w - x0), h: TILE.min(h - y0) };
+            let area = Region { x: x0, y: y0, w: TILE.min(w - x0), h: TILE.min(h - y0) };
             let mut from_y = [0.0, 1.0];
-            if search == Search::Full {
+            if search != Search::Small {
                 let (x, b) = correlator.tile(area, |_, _| (blocks::DCT8, 1.0));
                 from_y = [f32::from(x) / 84.0, 1.0 + f32::from(b) / 84.0];
             }
@@ -263,8 +262,8 @@ fn divide(
                     }
                     let (bw, bh) = blocks::size(kind);
                     let count = bw * bh;
-                    let desired = (0..bh)
-                        .flat_map(|row| &input.quant[(y0 + y + row) * w + x0 + x..][..bw]);
+                    let desired =
+                        (0..bh).flat_map(|row| &input.quant[(y0 + y + row) * w + x0 + x..][..bw]);
                     let mut quant = desired.clone().copied().fold(0.0, f32::max);
                     if count >= 4 {
                         let mean = desired.sum::<f32>() / count as f32;

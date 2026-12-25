@@ -45,7 +45,10 @@ impl Tables {
                 let (cols, rows) = strategy.size();
                 let (long, short) = (cols.max(rows), cols.min(rows));
                 for channel in table.chunks_exact_mut(long * short * 64) {
-                    channel.chunks_exact_mut(long * 8).take(short).for_each(|r| r[..long].fill(0.0));
+                    channel
+                        .chunks_exact_mut(long * 8)
+                        .take(short)
+                        .for_each(|r| r[..long].fill(0.0));
                 }
                 table
             })
@@ -90,12 +93,12 @@ impl Costs {
 /// How many possibilities to try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
 pub(super) enum Search {
-    /// Only blocks of 8x8
-    Simple,
     /// A few ways to transform blocks of 8x8, and larger blocks up to 16x16
     Small,
     /// All ways for 8x8, and larger blocks up to 64x64
     Full,
+    /// The same, with more possible positions for large blocks
+    Thorough,
 }
 
 pub(super) struct Chooser<'a> {
@@ -104,8 +107,8 @@ pub(super) struct Chooser<'a> {
     search: Search,
     forward: transform::Scratch,
     inverse: dct::Scratch,
-    coefficients: Vec<f32>,
-    errors: Vec<f32>,
+    coefficients: [Vec<f32>; 3],
+    errors: [Vec<f32>; 3],
     pixels: Vec<f32>,
     /// Position of the tile and its size, in blocks
     x0: usize,
@@ -127,8 +130,8 @@ impl<'a> Chooser<'a> {
             search,
             forward: transform::Scratch::new(),
             inverse: dct::Scratch::new(),
-            coefficients: vec![0.0; 3 * MAX_BLOCK],
-            errors: vec![0.0; MAX_BLOCK],
+            coefficients: [0, 1, 2].map(|_| vec![0.0; MAX_BLOCK]),
+            errors: [0, 1, 2].map(|_| vec![0.0; MAX_BLOCK]),
             pixels: vec![0.0; MAX_BLOCK],
             x0: 0,
             y0: 0,
@@ -148,9 +151,6 @@ impl<'a> Chooser<'a> {
         self.correlation = correlation;
         self.tile = [[DCT8; TILE]; TILE];
         self.estimates = [[0.0; TILE]; TILE];
-        if self.search == Search::Simple {
-            return self.tile;
-        }
         let favour_small = 1.0 - 0.4 / (self.costs.distance + 1.4);
         for y in 0..self.h {
             for x in 0..self.w {
@@ -159,12 +159,12 @@ impl<'a> Chooser<'a> {
                 self.estimates[y][x] = cost * favour_small;
             }
         }
-        self.merge(2, 0, 2);
+        self.merge(2);
         if self.search < Search::Full {
             return self.tile;
         }
-        self.merge(4, 0, 4);
-        self.merge(8, 0, 8);
+        self.merge(4);
+        self.merge(8);
         for y in 0..self.h.saturating_sub(1) {
             for x in 0..self.w.saturating_sub(1) {
                 if (x | y) % 2 != 0 {
@@ -172,8 +172,9 @@ impl<'a> Chooser<'a> {
                 }
             }
         }
-        for y in (0..self.h.saturating_sub(3)).step_by(2) {
-            for x in (0..self.w.saturating_sub(3)).step_by(2) {
+        let step = if self.search == Search::Thorough { 1 } else { 2 };
+        for y in (0..self.h.saturating_sub(3)).step_by(step) {
+            for x in (0..self.w.saturating_sub(3)).step_by(step) {
                 if (x | y) % 4 != 0 {
                     self.divide(4, x, y);
                 }
@@ -183,10 +184,10 @@ impl<'a> Chooser<'a> {
     }
 
     /// Tries to use larger transforms for each square of `side` blocks.
-    fn merge(&mut self, side: usize, start: usize, step: usize) {
+    fn merge(&mut self, side: usize) {
         let half = side / 2;
-        for y in (start..self.h).step_by(step) {
-            for x in (start..self.w).step_by(step) {
+        for y in (0..self.h).step_by(side) {
+            for x in (0..self.w).step_by(side) {
                 if x + side <= self.w && y + side <= self.h {
                     self.divide(side, x, y);
                 } else if x + side <= self.w && y + half <= self.h {
@@ -202,9 +203,10 @@ impl<'a> Chooser<'a> {
     fn try_single(&mut self, side: usize, wide: bool, x: usize, y: usize) {
         let [tall_kind, wide_kind, _] = kinds(side);
         let kind = if wide { wide_kind } else { tall_kind };
-        let cost = self.cost(kind, multipliers(side).0, x, y);
         let (w, h) = if wide { (side, side / 2) } else { (side / 2, side) };
-        if cost < self.total(x, y, w, h) {
+        let present = self.total(x, y, w, h);
+        let cost = self.cost(kind, multipliers(side).0, x, y, present);
+        if cost < present {
             self.set(kind, cost, x, y, w, h);
         }
     }
@@ -279,21 +281,22 @@ impl<'a> Chooser<'a> {
                 *sum = self.total(x + j * half, y + i * half, half, half);
             }
         }
+        let columns = [0, 1].map(|i| current[0][i] + current[1][i]);
+        let rows = [0, 1].map(|i| current[i][0] + current[i][1]);
         let mut talls = [f32::INFINITY; 2];
         let mut wides = [f32::INFINITY; 2];
         for i in 0..2 {
             if allow_tall && self.tile[y][x + i * half] != tall {
-                talls[i] = self.cost(tall, mul_half, x + i * half, y);
+                talls[i] = self.cost(tall, mul_half, x + i * half, y, columns[i]);
             }
             if allow_wide && self.tile[y + i * half][x] != wide {
-                wides[i] = self.cost(wide, mul_half, x, y + i * half);
+                wides[i] = self.cost(wide, mul_half, x, y + i * half, rows[i]);
             }
         }
-        let single = self.cost(square, mul_square, x, y);
-        let columns = [0, 1].map(|i| current[0][i] + current[1][i]);
-        let rows = [0, 1].map(|i| current[i][0] + current[i][1]);
         let cost_tall: f32 = (0..2).map(|i| talls[i].min(columns[i])).sum();
         let cost_wide: f32 = (0..2).map(|i| wides[i].min(rows[i])).sum();
+        let limit = cost_tall.min(cost_wide);
+        let single = self.cost(square, mul_square, x, y, limit);
         if single < cost_tall && single < cost_wide {
             self.set(square, single, x, y, side, side);
         } else if cost_tall < cost_wide {
@@ -337,7 +340,7 @@ impl<'a> Chooser<'a> {
             } else if kind != DCT8 && distance > 4.0 {
                 mul += if distance < 12.0 { 0.5 * 8.0 / (distance - 4.0) } else { 0.5 };
             }
-            let cost = self.cost(kind, mul, x, y);
+            let cost = self.cost(kind, mul, x, y, best.1);
             if cost < best.1 {
                 best = (kind, cost);
             }
@@ -345,28 +348,17 @@ impl<'a> Chooser<'a> {
         best
     }
 
-    /// Estimates bits and visible errors of a transform.
-    fn cost(&mut self, kind: u8, mul: f32, x: usize, y: usize) -> f32 {
+    /// Estimates bits and visible errors of a transform. Stops early if the cost is not less than
+    /// `limit`; the result is infinite then.
+    fn cost(&mut self, kind: u8, mul: f32, x: usize, y: usize, limit: f32) -> f32 {
         let Some(strategy) = Strategy::new(i32::from(kind)) else { return f32::INFINITY };
         let (cols, rows) = strategy.size();
         let blocks = cols * rows;
         let size = blocks * 64;
         let (x, y) = (self.x0 + x, self.y0 + y);
-        let input = self.input;
-        let stride = input.planes[0].w;
-        let start = y * 8 * stride + x * 8;
-        for (plane, out) in input.planes.iter().zip(self.coefficients.chunks_exact_mut(MAX_BLOCK)) {
-            transform::from_samples(
-                strategy,
-                &plane.data[start..],
-                stride,
-                &mut out[..size],
-                &mut self.forward,
-            );
-        }
-
+        let stride = self.input.planes[0].w;
         let quants = (0..rows)
-            .flat_map(|row| &input.quant[(y + row) * (stride / 8) + x..][..cols])
+            .flat_map(|row| &self.input.quant[(y + row) * (stride / 8) + x..][..cols])
             .copied();
         let quant = if blocks <= 2 {
             quants.fold(0.0, f32::max)
@@ -374,70 +366,106 @@ impl<'a> Chooser<'a> {
             let sum: f32 = quants.map(|q| q.powi(16)).sum();
             (sum / blocks as f32).powf(1.0 / 16.0)
         };
-
-        let (coefficients_x, rest) = self.coefficients.split_at(MAX_BLOCK);
-        let (coefficients_y, coefficients_b) = rest.split_at(MAX_BLOCK);
-        let luma = &coefficients_y[..size];
-        let mut cost = 0.0;
-        let mut loss = 0.0;
-        for (c, coefficients) in [coefficients_x, coefficients_y, coefficients_b].iter().enumerate() {
-            let factor = self.correlation[c];
-            let errors = &mut self.errors[..size];
-            let reciprocals = input.tables.reciprocals(strategy, c);
-            let factors = input.tables.factors(strategy, c);
-            let mut roots = [0.0f32; 8];
-            let mut nonzeros = [0.0f32; 8];
-            let tables = reciprocals.chunks_exact(8).zip(factors.chunks_exact(8));
-            let values = coefficients[..size].chunks_exact(8).zip(luma.chunks_exact(8));
-            for ((errors, (values, luma)), (reciprocals, factors)) in
-                errors.chunks_exact_mut(8).zip(values).zip(tables)
-            {
-                for i in 0..8 {
-                    let value = (values[i] - luma[i] * factor) * reciprocals[i] * quant;
-                    let rounded = round(value);
-                    errors[i] = (value - rounded) * factors[i];
-                    let magnitude = rounded.abs();
-                    roots[i] += magnitude.sqrt();
-                    nonzeros[i] += if magnitude > 0.0 { 1.0 } else { 0.0 };
-                }
-            }
-            cost += self.costs.delta * roots.iter().sum::<f32>();
-            let nonzeros = nonzeros.iter().sum::<f32>() as u32;
-            // Bits for the number of nonzero coefficients
-            let bits = log2_ceil(nonzeros + 1) + 1;
-            cost += self.costs.zeros * (log2_ceil(bits + 17) + bits) as f32;
-
-            let width = cols * 8;
-            let mut rows_out: [&mut [f32]; 64] = std::array::from_fn(|_| &mut [][..]);
-            for (slot, row) in rows_out.iter_mut().zip(self.pixels.chunks_exact_mut(width)) {
-                *slot = row;
-            }
-            let target = dct::Target { rows: &mut rows_out[..rows * 8], x: 0 };
-            dct::to_samples(strategy, errors, target, &mut self.inverse);
-            let offset = [12.0, 0.0, 4.0][c];
-            let mut sums = [0.0f32; 8];
-            for (dy, row) in self.pixels[..size].chunks_exact(width).enumerate() {
-                let visibility = &input.visibility.row(y * 8 + dy)[x * 8..][..width];
-                for (errors, visibility) in row.chunks_exact(8).zip(visibility.chunks_exact(8)) {
-                    for i in 0..8 {
-                        let error = errors[i] * (visibility[i] + offset);
-                        let square = error * error;
-                        let fourth = square * square;
-                        sums[i] += fourth * fourth;
-                    }
-                }
-            }
-            // The eighth powers of 8.2, 1 and 1.03
-            loss += sums.iter().sum::<f32>() * [20_441_408.0, 1.0, 1.266_770_1][c];
+        // Large blocks often have visible errors in the X channel.
+        let penalty = |c: usize| {
             if c == 0 && blocks >= 2 {
-                // Large blocks often have visible errors in this channel.
-                let penalty = 1.0 + (blocks as f32 / 8.0).min(3.0);
-                cost *= penalty;
-                loss *= penalty;
+                1.0 + (blocks as f32 / 8.0).min(3.0)
+            } else {
+                1.0
+            }
+        };
+
+        let samples = (y * stride + x) * 8;
+        let mut cost = 0.0;
+        for c in [1, 0, 2] {
+            transform::from_samples(
+                strategy,
+                &self.input.planes[c].data[samples..],
+                stride,
+                &mut self.coefficients[c][..size],
+                &mut self.forward,
+            );
+            cost += mul * penalty(c) * self.bits(strategy, c, size, quant);
+            if cost >= limit {
+                return f32::INFINITY;
             }
         }
-        let loss = (loss / size as f32).powf(1.0 / 8.0) * size as f32 / quant;
-        cost * mul + self.costs.loss * loss
+        let mut loss = 0.0;
+        for c in [1, 0, 2] {
+            // The eighth powers of 8.2, 1 and 1.03
+            let weight = [20_441_408.0, 1.0, 1.266_770_1][c];
+            loss += weight * penalty(c) * self.visible_errors(strategy, c, samples);
+            let average = (loss / size as f32).powf(1.0 / 8.0);
+            let total = cost + self.costs.loss * average * size as f32 / quant;
+            if total >= limit {
+                return f32::INFINITY;
+            }
+            if c == 2 {
+                return total;
+            }
+        }
+        f32::INFINITY
+    }
+
+    /// Quantises the coefficients of a channel. Returns an estimate of their bits, and stores the
+    /// errors.
+    fn bits(&mut self, strategy: Strategy, c: usize, size: usize, quant: f32) -> f32 {
+        let factor = self.correlation[c];
+        let tables = self.input.tables;
+        let reciprocals = tables.reciprocals(strategy, c).chunks_exact(8);
+        let factors = tables.factors(strategy, c).chunks_exact(8);
+        let values = self.coefficients[c][..size].chunks_exact(8);
+        let luma = self.coefficients[1][..size].chunks_exact(8);
+        let mut roots = [0.0f32; 8];
+        let mut nonzeros = [0.0f32; 8];
+        for (((errors, values), luma), (reciprocals, factors)) in self.errors[c][..size]
+            .chunks_exact_mut(8)
+            .zip(values)
+            .zip(luma)
+            .zip(reciprocals.zip(factors))
+        {
+            for i in 0..8 {
+                let value = (values[i] - luma[i] * factor) * reciprocals[i] * quant;
+                let rounded = round(value);
+                errors[i] = (value - rounded) * factors[i];
+                let magnitude = rounded.abs();
+                roots[i] += magnitude.sqrt();
+                nonzeros[i] += if magnitude > 0.0 { 1.0 } else { 0.0 };
+            }
+        }
+        let nonzeros = nonzeros.iter().sum::<f32>() as u32;
+        // Bits for the number of nonzero coefficients
+        let bits = log2_ceil(nonzeros + 1) + 1;
+        self.costs.delta * roots.iter().sum::<f32>()
+            + self.costs.zeros * (log2_ceil(bits + 17) + bits) as f32
+    }
+
+    /// The sum of the eighth powers of the errors of a channel after the inverse transform.
+    /// `start` is the index of the first sample.
+    fn visible_errors(&mut self, strategy: Strategy, c: usize, start: usize) -> f32 {
+        let (cols, rows) = strategy.size();
+        let (width, height) = (cols * 8, rows * 8);
+        let mut targets: [&mut [f32]; 64] = std::array::from_fn(|_| &mut [][..]);
+        for (slot, row) in targets.iter_mut().zip(self.pixels.chunks_exact_mut(width)) {
+            *slot = row;
+        }
+        let target = dct::Target { rows: &mut targets[..height], x: 0 };
+        dct::to_samples(strategy, &mut self.errors[c][..width * height], target, &mut self.inverse);
+        let offset = [12.0, 0.0, 4.0][c];
+        let mut sums = [0.0f32; 8];
+        let visibility = self.input.visibility.data[start..].chunks(self.input.visibility.w);
+        for (row, visibility) in self.pixels.chunks_exact(width).take(height).zip(visibility) {
+            for (errors, visibility) in row.chunks_exact(8).zip(visibility.chunks_exact(8)) {
+                for i in 0..8 {
+                    let error = errors[i] * (visibility[i] + offset);
+                    // Without the summand, powers of tiny errors would be subnormal, and slow.
+                    let square = error * error + 1e-9;
+                    let fourth = square * square;
+                    sums[i] += fourth * fourth;
+                }
+            }
+        }
+        sums.iter().sum()
     }
 }
 
