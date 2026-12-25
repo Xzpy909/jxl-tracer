@@ -6,6 +6,7 @@ use super::headers::Region;
 use super::input::Pixels;
 use super::modular::{self, Settings};
 use super::Effort;
+use crate::modular::Channel;
 use crate::par;
 
 /// Side of the groups that are encoded independently.
@@ -60,15 +61,31 @@ pub(super) fn settings(effort: Effort) -> Settings {
 /// Encodes the sections of a frame.
 pub(super) fn sections(pixels: &Pixels, settings: &Settings, threads: usize) -> Vec<Vec<u8>> {
     let Region { w, h, .. } = pixels.region;
+    let colors = if pixels.channels > 2 { 3 } else { 1 };
+    let channels = |part| (0..pixels.channels).map(|c| pixels.channel(c, part)).collect();
+    sections_of((w, h), None, colors, channels, settings, threads)
+}
+
+/// Encodes the sections of a frame whose channels come from a function. `steps` are the step
+/// sizes of X, Y and B if those are the colours.
+pub(super) fn sections_of(
+    (w, h): (usize, usize),
+    steps: Option<[f32; 3]>,
+    colors: usize,
+    channels: impl Fn(Region) -> Vec<Channel> + Sync,
+    settings: &Settings,
+    threads: usize,
+) -> Vec<Vec<u8>> {
     let mut first = BitWriter::default();
-    // Default quantisation of low frequencies, which is of no use here, and no global tree
-    first.bool(true);
+    first.bool(steps.is_none());
+    for step in steps.into_iter().flatten() {
+        first.f16(step * 128.0);
+    }
+    // No global tree
     first.bool(false);
     let encode = |x: usize, y: usize, out: &mut BitWriter| {
         let part = Region { x, y, w: GROUP_SIDE.min(w - x), h: GROUP_SIDE.min(h - y) };
-        let channels: Vec<_> = (0..pixels.channels).map(|c| pixels.channel(c, part)).collect();
-        let colors = if pixels.channels > 2 { 3 } else { 1 };
-        modular::write(channels, colors, settings, out);
+        modular::write(channels(part), colors, settings, out);
     };
     if w.max(h) <= GROUP_SIDE {
         encode(0, 0, &mut first);

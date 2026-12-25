@@ -9,12 +9,14 @@ mod coefficients;
 mod color;
 mod correlation;
 mod filters;
+mod patches;
 mod transform;
 mod write;
 
-use super::headers::{FrameHeader, Region};
+use super::headers::{Frame, FrameHeader, Region};
 use super::input::{Pixels, Samples};
 use super::Effort;
+use crate::headers::FLAG_PATCHES;
 use crate::modular::Channel;
 use crate::par;
 use crate::render::Plane;
@@ -22,6 +24,7 @@ use crate::vardct::strategy::Strategy;
 use crate::vardct::GROUP;
 use blocks::{Chooser, Search, Tables, COVERED, TILE};
 use coefficients::BlockQuantiser;
+use patches::Patches;
 
 pub(super) use color::ToXyb;
 
@@ -129,18 +132,23 @@ pub(super) struct Settings<'a> {
     pub(super) hide_transparent: bool,
 }
 
-/// Encodes the sections of a frame, and changes the header accordingly.
+/// Encodes the sections of a frame, and changes the header accordingly. There may be another frame
+/// that has to come first.
 pub(super) fn sections(
     pixels: &Pixels,
     settings: &Settings,
     header: &mut FrameHeader,
-) -> Vec<Vec<u8>> {
+) -> (Option<Frame>, Vec<Vec<u8>>) {
     let &Settings { distance, effort, threads, .. } = settings;
     let mut planes = settings.color.convert(pixels, settings.largest, threads);
     let Region { w, h, .. } = pixels.region;
     let alpha = header.alpha.then(|| alpha_channel(pixels));
     if let (Some(alpha), true) = (&alpha, settings.hide_transparent) {
         color::simplify_transparent(&mut planes, alpha);
+    }
+    let patches = Patches::extract(&mut planes, (w, h), distance, effort, header.alpha, threads);
+    if patches.is_some() {
+        header.flags |= FLAG_PATCHES;
     }
     planes.iter_mut().for_each(|plane| color::pad(plane, w, h));
 
@@ -196,7 +204,15 @@ pub(super) fn sections(
         );
     }
     drop((planes, original, activity));
-    write::sections(&blocks, &coefficients, &quantiser, alpha.as_ref(), effort, distance, threads)
+    let parts = write::Parts {
+        patches: patches.as_ref(),
+        blocks: &blocks,
+        coefficients: &coefficients,
+        quantiser: &quantiser,
+        alpha: alpha.as_ref(),
+    };
+    let sections = write::sections(&parts, effort, distance, threads);
+    (patches.map(|patches| patches.frame), sections)
 }
 
 /// The alpha channel. Numbers with a fraction get turned into integers with 16 bits.

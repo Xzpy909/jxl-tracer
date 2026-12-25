@@ -254,18 +254,9 @@ impl Encoder {
         }
         let pixels = Pixels { samples, width: self.width, channels, region };
         let mut header = FrameHeader {
-            modular: true,
-            xyb: false,
-            alpha: self.layout.has_alpha(),
-            flags: 0,
-            group_size_shift: 3,
-            x_qm_scale: 2,
-            b_qm_scale: 2,
-            gaborish: false,
-            epf_iterations: 0,
             region: (region != whole).then_some(region),
             duration: animated.then_some(duration.max(1)),
-            last: true,
+            ..FrameHeader::modular(self.layout.has_alpha())
         };
         self.pending = Some(match self.options.quality {
             Quality::Lossless => {
@@ -284,7 +275,10 @@ impl Encoder {
                     largest: (1u32 << depth.bits.min(16)) - 1,
                     hide_transparent: !self.options.premultiplied_alpha,
                 };
-                let sections = lossy::sections(&pixels, &settings, &mut header);
+                let (patches, sections) = lossy::sections(&pixels, &settings, &mut header);
+                if let Some(patches) = patches {
+                    patches.write(&mut self.frames);
+                }
                 Frame { header, sections }
             }
         });

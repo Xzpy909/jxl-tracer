@@ -99,6 +99,14 @@ pub(super) struct Pixels<'a> {
     pub(super) region: Region,
 }
 
+impl Channel {
+    /// Copies a part.
+    pub(super) fn crop(&self, part: Region) -> Channel {
+        let rows = (part.y..part.y + part.h).flat_map(|y| &self.row(y)[part.x..][..part.w]);
+        Channel { data: rows.copied().collect(), ..Channel::new(part.w, part.h, 0, 0) }
+    }
+}
+
 impl Pixels<'_> {
     /// Extracts one channel of a part of the region as integers.
     pub(super) fn channel(&self, c: usize, part: Region) -> Channel {

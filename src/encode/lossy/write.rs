@@ -1,5 +1,6 @@
 //! Writes the sections of a VarDCT frame.
 
+use super::patches::Patches;
 use super::{Blocks, Coefficients, Quantiser, LF_GROUP};
 use crate::bits::{ceil_log2, Dist};
 use crate::encode::bits::{pack_signed, BitWriter};
@@ -52,26 +53,37 @@ const METADATA: Settings = Settings {
     entropy: entropy::Settings { configs: 7, lz77_chain: 0, thorough: true },
 };
 
+/// What a frame consists of.
+pub(super) struct Parts<'a> {
+    pub(super) patches: Option<&'a Patches>,
+    pub(super) blocks: &'a Blocks,
+    pub(super) coefficients: &'a [Coefficients],
+    pub(super) quantiser: &'a Quantiser,
+    pub(super) alpha: Option<&'a Channel>,
+}
+
 pub(super) fn sections(
-    blocks: &Blocks,
-    coefficients: &[Coefficients],
-    quantiser: &Quantiser,
-    alpha: Option<&Channel>,
+    parts: &Parts,
     effort: Effort,
     distance: f32,
     threads: usize,
 ) -> Vec<Vec<u8>> {
+    let &Parts { patches, blocks, coefficients, quantiser, alpha } = parts;
     let groups = coefficients.len();
     let contexts = BlockContexts::choose(blocks, distance);
     let alpha_settings = lossless::settings(effort);
     let alpha_part = |area: Region, out: &mut BitWriter| {
         if let Some(alpha) = alpha {
-            let part = crop(alpha, area.x * 8, area.y * 8, GROUP * 8);
-            modular::write(vec![part], 0, &alpha_settings, out);
+            let (x, y, side) = (area.x * 8, area.y * 8, GROUP * 8);
+            let part = Region { x, y, w: side.min(alpha.w - x), h: side.min(alpha.h - y) };
+            modular::write(vec![alpha.crop(part)], 0, &alpha_settings, out);
         }
     };
 
     let mut first = BitWriter::default();
+    if let Some(patches) = patches {
+        patches.write(&mut first);
+    }
     // Default step sizes of the low frequencies
     first.bool(true);
     let dist = [Bits(11, 1), Bits(11, 2049), Bits(12, 4097), Bits(16, 8193)];
@@ -137,15 +149,6 @@ pub(super) fn sections(
     parts.into_iter().map(BitWriter::finish).collect()
 }
 
-/// Copies a square of up to `side` samples.
-fn crop(channel: &Channel, x: usize, y: usize, side: usize) -> Channel {
-    let (w, h) = (side.min(channel.w - x), side.min(channel.h - y));
-    let mut out = Channel::new(w, h, 0, 0);
-    out.data = (y..y + h).flat_map(|y| &channel.row(y)[x..x + w]).copied().collect();
-    out
-}
-
-/// Quantises and writes the averages of the blocks.
 fn write_lf(
     blocks: &Blocks,
     area: Region,
@@ -213,7 +216,8 @@ fn write_metadata(blocks: &Blocks, area: Region, out: &mut BitWriter) {
             data: values.iter().map(|&v| i32::from(v)).collect(),
             ..Channel::new(blocks.tiles_per_row(), values.len() / blocks.tiles_per_row(), 0, 0)
         };
-        crop(&all, area.x / super::TILE, area.y / super::TILE, side)
+        let (x, y) = (area.x / super::TILE, area.y / super::TILE);
+        all.crop(Region { x, y, w: side.min(all.w - x), h: side.min(all.h - y) })
     };
     let mut kinds = Vec::new();
     let mut quants = Vec::new();

@@ -205,6 +205,8 @@ impl ImageHeader<'_> {
 /// The parts of a frame header that differ between images.
 #[derive(Clone, Debug)]
 pub(crate) struct FrameHeader {
+    /// Where to store a frame that isn't shown. It has a region, whose position doesn't matter.
+    pub(crate) reference_only: Option<u32>,
     pub(crate) modular: bool,
     pub(crate) xyb: bool,
     pub(crate) alpha: bool,
@@ -226,10 +228,29 @@ pub(crate) struct FrameHeader {
 const REFERENCE: u64 = 1;
 
 impl FrameHeader {
+    /// A frame in the Modular mode that covers the whole image, without filters.
+    pub(crate) fn modular(alpha: bool) -> Self {
+        FrameHeader {
+            reference_only: None,
+            modular: true,
+            xyb: false,
+            alpha,
+            flags: 0,
+            group_size_shift: 3,
+            x_qm_scale: 2,
+            b_qm_scale: 2,
+            gaborish: false,
+            epf_iterations: 0,
+            region: None,
+            duration: None,
+            last: true,
+        }
+    }
+
     fn write(&self, out: &mut BitWriter) {
         out.bool(false);
-        // A regular frame
-        out.write(2, 0);
+        let visible = self.reference_only.is_none();
+        out.write(2, if visible { 0 } else { 2 });
         out.bool(self.modular);
         out.u64(self.flags);
         if !self.xyb {
@@ -247,33 +268,26 @@ impl FrameHeader {
             out.write(3, u64::from(self.x_qm_scale));
             out.write(3, u64::from(self.b_qm_scale));
         }
-        // One pass
-        out.write(2, 0);
+        if visible {
+            // One pass
+            out.write(2, 0);
+        }
         out.bool(self.region.is_some());
         if let Some(region) = &self.region {
             let dist = [Bits(8, 0), Bits(11, 256), Bits(14, 2304), Bits(30, 18688)];
-            out.u32(dist, pack_signed(region.x as i32));
-            out.u32(dist, pack_signed(region.y as i32));
+            if visible {
+                out.u32(dist, pack_signed(region.x as i32));
+                out.u32(dist, pack_signed(region.y as i32));
+            }
             out.u32(dist, region.w as u32);
             out.u32(dist, region.h as u32);
         }
-        for _ in 0..1 + usize::from(self.alpha) {
-            // Replaces what was there before.
-            out.write(2, 0);
-            if self.region.is_some() {
-                out.write(2, REFERENCE);
-            }
-        }
-        if let Some(duration) = self.duration {
-            out.u32([Val(0), Val(1), Bits(8, 0), Bits(32, 0)], duration);
-        }
-        out.bool(self.last);
-        if !self.last {
-            out.write(2, REFERENCE);
-            if self.region.is_none() {
-                // Store it after the conversion of colours.
-                out.bool(false);
-            }
+        if let Some(place) = self.reference_only {
+            out.write(2, u64::from(place));
+            // Store it before the conversion of colours.
+            out.bool(true);
+        } else {
+            self.write_blending(out);
         }
         // No name
         out.write(2, 0);
@@ -295,6 +309,27 @@ impl FrameHeader {
             out.u64(0);
         }
         out.u64(0);
+    }
+
+    fn write_blending(&self, out: &mut BitWriter) {
+        for _ in 0..1 + usize::from(self.alpha) {
+            // Replaces what was there before.
+            out.write(2, 0);
+            if self.region.is_some() {
+                out.write(2, REFERENCE);
+            }
+        }
+        if let Some(duration) = self.duration {
+            out.u32([Val(0), Val(1), Bits(8, 0), Bits(32, 0)], duration);
+        }
+        out.bool(self.last);
+        if !self.last {
+            out.write(2, REFERENCE);
+            if self.region.is_none() {
+                // Store it after the conversion of colours.
+                out.bool(false);
+            }
+        }
     }
 }
 
