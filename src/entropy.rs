@@ -4,20 +4,20 @@ use crate::bits::{ceil_log2, BitReader, Dist};
 use crate::error::{invalid, Error, Result};
 use crate::tables::SPECIAL_DISTANCES;
 
-const ANS_LOG_TAB_SIZE: u32 = 12;
-const ANS_TAB_SIZE: u32 = 1 << ANS_LOG_TAB_SIZE;
-const ANS_FINAL_STATE: u32 = 0x13_0000;
-const PREFIX_MAX_BITS: usize = 15;
+pub(crate) const ANS_LOG_TAB_SIZE: u32 = 12;
+pub(crate) const ANS_TAB_SIZE: u32 = 1 << ANS_LOG_TAB_SIZE;
+pub(crate) const ANS_FINAL_STATE: u32 = 0x13_0000;
+pub(crate) const PREFIX_MAX_BITS: usize = 15;
 const HUFFMAN_ROOT_BITS: u32 = 8;
-const LZ77_WINDOW: usize = 1 << 20;
+pub(crate) const LZ77_WINDOW: usize = 1 << 20;
 const MAX_CLUSTERS: u32 = 256;
 
 /// How a token expands to an integer.
 #[derive(Clone, Copy, Debug)]
-struct UintConfig {
-    split_exponent: u32,
-    msb: u32,
-    lsb: u32,
+pub(crate) struct UintConfig {
+    pub(crate) split_exponent: u32,
+    pub(crate) msb: u32,
+    pub(crate) lsb: u32,
 }
 
 impl UintConfig {
@@ -56,12 +56,25 @@ impl UintConfig {
 
 /// Entry of an alias table; `freq1`, `offset1` and `right` apply above `cutoff`.
 #[derive(Clone, Copy, Default)]
-struct AliasEntry {
+pub(crate) struct AliasEntry {
     cutoff: u16,
     freq0: u16,
     freq1: u16,
     offset1: u16,
     right: u8,
+}
+
+impl AliasEntry {
+    /// Looks up a position in the table. Returns the symbol, its frequency, and the offset that
+    /// has to be added to `pos` to number the positions of the symbol.
+    #[inline(always)]
+    pub(crate) fn get(&self, index: u32, pos: u32) -> (u32, u16, u32) {
+        if pos >= u32::from(self.cutoff) {
+            (u32::from(self.right), self.freq1, u32::from(self.offset1))
+        } else {
+            (index, self.freq0, 0)
+        }
+    }
 }
 
 /// Two level lookup table of a prefix code.
@@ -527,7 +540,11 @@ fn parse_histogram(br: &mut BitReader) -> Result<Vec<u32>> {
 }
 
 /// Appends the alias table for a histogram that sums to `ANS_TAB_SIZE`.
-fn push_alias_table(counts: &[u32], log_alpha: u32, out: &mut Vec<AliasEntry>) -> Result<()> {
+pub(crate) fn push_alias_table(
+    counts: &[u32],
+    log_alpha: u32,
+    out: &mut Vec<AliasEntry>,
+) -> Result<()> {
     let size = 1usize << log_alpha;
     let used = counts.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
     if used > size || counts.len() > size {
@@ -606,11 +623,7 @@ impl Reader<'_> {
             let index = slot >> log_entry;
             let pos = slot & ((1 << log_entry) - 1);
             let entry = &self.code.alias[(cluster << self.code.log_alpha) + index as usize];
-            let (symbol, offset, freq) = if pos >= u32::from(entry.cutoff) {
-                (u32::from(entry.right), u32::from(entry.offset1), entry.freq1)
-            } else {
-                (index, 0, entry.freq0)
-            };
+            let (symbol, freq, offset) = entry.get(index, pos);
             self.state = u32::from(freq)
                 .wrapping_mul(self.state >> ANS_LOG_TAB_SIZE)
                 .wrapping_add(offset)

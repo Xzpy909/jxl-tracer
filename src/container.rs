@@ -3,7 +3,7 @@
 use crate::error::{invalid, Error, Result};
 use std::borrow::Cow;
 
-const SIGNATURE: [u8; 12] = [0, 0, 0, 12, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A];
+pub(crate) const SIGNATURE: [u8; 12] = [0, 0, 0, 12, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A];
 
 /// The parts of a file that matter to the decoder.
 pub(crate) struct Container<'a> {

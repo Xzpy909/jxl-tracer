@@ -231,7 +231,7 @@ pub struct ToneMapping {
 }
 
 impl ToneMapping {
-    const DEFAULT: ToneMapping = ToneMapping {
+    pub(crate) const DEFAULT: ToneMapping = ToneMapping {
         intensity_target: 255.0,
         min_nits: 0.0,
         relative_to_max_display: false,

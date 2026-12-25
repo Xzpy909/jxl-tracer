@@ -25,6 +25,7 @@
 mod bits;
 mod color;
 mod container;
+mod encode;
 mod entropy;
 mod error;
 mod frame;
@@ -46,6 +47,7 @@ pub use color::{
     Chromaticity, ColorEncoding, ColorSpace, Primaries, RenderingIntent, TransferFunction,
     WhitePoint,
 };
+pub use encode::{encode, Effort, EncodeOptions, Encoder, Layout, Quality, Samples};
 pub use error::{Error, Result};
 pub use headers::{Animation, BitDepth, ExtraChannelInfo, ExtraChannelKind, ToneMapping};
 pub use output::Frame;
