@@ -392,7 +392,8 @@ impl XybConverter {
         if let Some((weights, exponent)) = self.hlg {
             for ((r, g), b) in xs.iter_mut().zip(ys.iter_mut()).zip(bs.iter_mut()) {
                 let luminance = weights[0] * *r + weights[1] * *g + weights[2] * *b;
-                let ratio = luminance.powf(exponent).min(1e9);
+                // Black, and rounding errors below it, have no useful ratio.
+                let ratio = if luminance > 0.0 { luminance.powf(exponent).min(1e9) } else { 1.0 };
                 for v in [r, g, b] {
                     *v *= ratio;
                 }

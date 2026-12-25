@@ -31,6 +31,11 @@ pub(super) use color::ToXyb;
 /// Blocks along the side of the areas that share a section for low frequencies.
 const LF_GROUP: usize = 256;
 
+/// Steps of the low frequencies per unit of X, Y and B, before other factors.
+const LF_SCALE: [f32; 3] = [4096.0, 512.0, 256.0];
+/// Low frequencies have one more bit if they are coarser than this.
+const EXTRA_PRECISION: f32 = 30.0;
+
 /// How quantised numbers relate to coefficients.
 struct Quantiser {
     /// In units of 1 / 65536
@@ -42,10 +47,17 @@ struct Quantiser {
 
 impl Quantiser {
     /// Chooses numbers such that the quantisation of blocks fits into the range from 1 to 256.
-    fn new(distance: f32, channel_scale: [f32; 3]) -> Self {
+    fn new(distance: f32, channel_scale: [f32; 3], planes: &[Plane; 3]) -> Self {
         // Errors in low frequencies become visible more slowly at larger distances.
         let lf_distance = (0.3 * (distance / 0.3).powf(0.83)).min(distance).max(0.5 * distance);
-        let lf = (1.095_924 / lf_distance).min(50.0);
+        let mut lf = (1.095_924 / lf_distance).min(50.0);
+        // Very bright images need larger steps, since low frequencies have at most 16 bits.
+        let largest = planes.iter().zip(LF_SCALE).fold(0.0, |largest: f32, (plane, scale)| {
+            plane.data.iter().fold(largest, |largest, v| largest.max(v.abs() * scale))
+        });
+        if lf * largest > if lf < EXTRA_PRECISION { 15000.0 } else { 30000.0 } {
+            lf = 15000.0 / largest;
+        }
         let typical = 0.39 / distance;
         let global = (65536.0 * typical / 5.0).clamp(1.0, 32768.0) as u32;
         let global = global.min((lf * 4096.0 * 1.6) as u32).max(1);
@@ -59,7 +71,7 @@ impl Quantiser {
 
     /// Step sizes of the low frequencies.
     fn lf_steps(&self) -> [f32; 3] {
-        [4096.0, 512.0, 256.0].map(|v| 1.0 / (v * self.scale() * self.lf as f32))
+        LF_SCALE.map(|v| 1.0 / (v * self.scale() * self.lf as f32))
     }
 }
 
@@ -165,8 +177,11 @@ pub(super) fn sections(
     header.epf_iterations =
         [0.7, 1.5, 4.0].iter().filter(|&&limit| distance >= limit).count() as u32;
     let channel_scale = [header.x_qm_scale, 2, header.b_qm_scale];
-    let quantiser =
-        Quantiser::new(distance, channel_scale.map(|scale| 1.25f32.powi(scale as i32 - 2)));
+    let quantiser = Quantiser::new(
+        distance,
+        channel_scale.map(|scale| 1.25f32.powi(scale as i32 - 2)),
+        &planes,
+    );
 
     // Without the blur, the quantisation has to be finer.
     let quant_distance = if header.gaborish { distance } else { distance * 0.62 };

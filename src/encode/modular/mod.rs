@@ -84,6 +84,12 @@ pub(crate) fn write(
         threshold: settings.threshold,
     };
     let mut properties = settings.properties.to_vec();
+    if may_overflow(&channels) {
+        // libjxl up to at least version 0.13 gets this property wrong if it overflows, in case it
+        // is the only one. That needs floats with different signs.
+        properties.retain(|&property| property != PROPERTY_GRADIENT);
+        properties.extend([10, 11].iter().filter(|p| !settings.properties.contains(p)));
+    }
     if settings.references > 0 && channels.len() > palettes + 1 {
         let references = settings.references.min(channels.len() - palettes - 1);
         properties.extend(
@@ -106,6 +112,14 @@ pub(crate) fn write(
     let tree = Tree::new(&source.learn(choices, settings.samples));
     write_header(params, &transforms, out);
     source.write(&tree, settings.entropy, out);
+}
+
+/// Whether the sum of two samples minus another one can exceed 32 bits.
+fn may_overflow(channels: &[Channel]) -> bool {
+    let samples = || channels.iter().flat_map(|channel| &channel.data);
+    let min = i64::from(samples().min().copied().unwrap_or(0));
+    let max = i64::from(samples().max().copied().unwrap_or(0));
+    2 * max - min > i64::from(i32::MAX) || 2 * min - max < i64::from(i32::MIN)
 }
 
 /// Applies the transforms that seem to be useful.

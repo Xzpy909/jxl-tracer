@@ -217,6 +217,18 @@ pub struct Animation {
     pub(crate) timecodes: bool,
 }
 
+impl Animation {
+    /// An animation with `numerator / denominator` ticks per second that repeats forever.
+    pub fn new(numerator: u32, denominator: u32) -> Self {
+        Animation {
+            ticks_numerator: numerator,
+            ticks_denominator: denominator,
+            loops: 0,
+            timecodes: false,
+        }
+    }
+}
+
 /// Brightness information for HDR images.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToneMapping {

@@ -112,6 +112,10 @@ impl ToXyb {
         let curves;
         if let Some(icc) = icc {
             let profile = Profile { data: icc };
+            // With a table, matrix and curves are only an approximation.
+            if profile.tag(b"A2B0").is_ok() || profile.tag(b"A2B1").is_ok() {
+                return Err(COMPLEX);
+            }
             if color.space == ColorSpace::Gray {
                 curves = vec![profile.curve(b"kTRC")?];
             } else {
@@ -168,7 +172,9 @@ impl ToXyb {
             match pixels.samples {
                 Samples::U8(data) => tables[curve][usize::from(data[at])],
                 Samples::U16(data) => tables[curve][usize::from(data[at])],
-                Samples::F32(data) => self.curves[curve].eval(data[at], self.intensity_target),
+                Samples::F32(data) => {
+                    self.curves[curve].eval(data[at], self.intensity_target).clamp(-1e6, 1e6)
+                }
             }
         };
         let has_color = pixels.channels > 2;
@@ -250,14 +256,12 @@ struct Profile<'a> {
 
 impl<'a> Profile<'a> {
     fn tag(&self, name: &[u8; 4]) -> Result<&'a [u8]> {
-        const MISSING: Error =
-            Error::Unsupported("lossy encoding with an ICC profile other than a matrix and curves");
         let count = read_u32(self.data, 128).unwrap_or(0) as usize;
         let entries = self.data.get(132..).unwrap_or_default().chunks_exact(12);
-        let entry = entries.take(count).find(|entry| entry[..4] == name[..]).ok_or(MISSING)?;
+        let entry = entries.take(count).find(|entry| entry[..4] == name[..]).ok_or(COMPLEX)?;
         let start = read_u32(entry, 4).unwrap_or(0) as usize;
         let size = read_u32(entry, 8).unwrap_or(0) as usize;
-        self.data.get(start..).and_then(|data| data.get(..size)).ok_or(MISSING)
+        self.data.get(start..).and_then(|data| data.get(..size)).ok_or(COMPLEX)
     }
 
     fn xyz(&self, name: &[u8; 4]) -> Result<[f32; 3]> {
@@ -301,6 +305,8 @@ impl<'a> Profile<'a> {
     }
 }
 
+const COMPLEX: Error =
+    Error::Unsupported("lossy encoding with an ICC profile other than a matrix and curves");
 const BROKEN: Error = Error::InvalidInput("the ICC profile is damaged");
 
 fn read_u32(data: &[u8], at: usize) -> Option<u32> {

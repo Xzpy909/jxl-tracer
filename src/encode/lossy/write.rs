@@ -157,7 +157,7 @@ fn write_lf(
     out: &mut BitWriter,
 ) {
     // Numbers with more bits than usual could be too much for some decoders.
-    let precision = u32::from(quantiser.scale() * (quantiser.lf as f32) < 30.0);
+    let precision = u32::from(quantiser.scale() * (quantiser.lf as f32) < super::EXTRA_PRECISION);
     out.write(2, u64::from(precision));
     let steps = quantiser.lf_steps().map(|step| step / (1 << precision) as f32);
     let mut channels: Vec<Channel> = Vec::with_capacity(3);
