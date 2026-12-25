@@ -1,0 +1,276 @@
+//! A JPEG XL decoder written in safe Rust, without dependencies.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let data = std::fs::read("whiplash.jxl")?;
+//! let image = jxl_tracer::decode(&data)?;
+//! let frame = &image.frames[0];
+//! let rgba: Vec<u8> = frame.to_rgba8();
+//! assert_eq!(rgba.len(), frame.width * frame.height * 4);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Animations can be decoded one frame at a time with a [`Decoder`].
+//!
+//! # Colours
+//!
+//! Samples are in the colour space given by [`Info::color`], or by [`Info::icc`] if there is a
+//! profile; this crate does not convert between colour spaces. Most lossy files use an internal
+//! colour space that can be converted to any other. If such a file has an ICC profile, the samples
+//! are converted to sRGB instead of the space of the profile.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod bits;
+mod color;
+mod container;
+mod entropy;
+mod error;
+mod frame;
+mod headers;
+mod icc;
+mod modular;
+mod output;
+mod par;
+mod render;
+mod tables;
+mod vardct;
+
+use bits::BitReader;
+use frame::{Context, State};
+use headers::{FrameKind, ImageHeader, Size};
+use std::borrow::Cow;
+
+pub use color::{
+    Chromaticity, ColorEncoding, ColorSpace, Primaries, RenderingIntent, TransferFunction,
+    WhitePoint,
+};
+pub use error::{Error, Result};
+pub use headers::{Animation, BitDepth, ExtraChannelInfo, ExtraChannelKind, ToneMapping};
+pub use output::Frame;
+
+/// Settings for decoding.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Options {
+    /// Largest number of samples (width times height times number of channels) to accept.
+    ///
+    /// The number of channels includes three for the colours. Decoding needs somewhat more than 8
+    /// bytes per sample, and more if frames refer to others.
+    pub max_samples: usize,
+    /// Number of threads to use; 0 stands for the number of processors.
+    pub threads: usize,
+    /// Whether to draw spot colours on top of the image. Their channels are available either way.
+    pub render_spot_colors: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { max_samples: 1 << 29, threads: 0, render_spot_colors: true }
+    }
+}
+
+/// What is known about an image without decoding it.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Info {
+    /// Width in pixels, with the orientation taken into account.
+    pub width: usize,
+    /// Height in pixels, with the orientation taken into account.
+    pub height: usize,
+    /// Size at which the image should be displayed, if that is different.
+    pub intrinsic_size: Option<(usize, usize)>,
+    /// The orientation from the file, with the same meaning as in Exif. Frames are already
+    /// rotated accordingly, so there is usually no need to look at this.
+    pub orientation: u32,
+    /// How colour samples were stored before compression.
+    pub bit_depth: BitDepth,
+    /// Colour encoding of the decoded samples. Not meaningful if there is an ICC profile.
+    pub color: ColorEncoding,
+    /// ICC profile of the decoded samples.
+    pub icc: Option<Vec<u8>>,
+    /// ICC profile of the original image, if samples were converted from it to `color`.
+    pub original_icc: Option<Vec<u8>>,
+    /// Channels besides the colours.
+    pub extra_channels: Vec<ExtraChannelInfo>,
+    /// Timing, if the image is an animation.
+    pub animation: Option<Animation>,
+    /// Size of the embedded preview.
+    pub preview_size: Option<(usize, usize)>,
+    /// Brightness information for HDR images.
+    pub tone_mapping: ToneMapping,
+    /// Exif metadata, starting with a TIFF header.
+    pub exif: Option<Vec<u8>>,
+    /// XMP metadata.
+    pub xml: Option<Vec<u8>>,
+}
+
+impl Info {
+    /// Whether there is an alpha channel.
+    pub fn has_alpha(&self) -> bool {
+        self.extra_channels.iter().any(ExtraChannelInfo::is_alpha)
+    }
+}
+
+/// Whether the data looks like a JPEG XL file.
+pub fn is_jxl(data: &[u8]) -> bool {
+    container::has_signature(data) || data.starts_with(&[0xFF, 0x0A])
+}
+
+/// A completely decoded image.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Image {
+    /// Properties of the image.
+    pub info: Info,
+    /// All frames; at least one. Images that are not animations have exactly one frame.
+    pub frames: Vec<Frame>,
+}
+
+/// Decodes a file with the default [`Options`].
+///
+/// All frames of an animation are kept in memory; a [`Decoder`] avoids that.
+pub fn decode(data: &[u8]) -> Result<Image> {
+    let mut decoder = Decoder::new(data)?;
+    let mut frames = Vec::new();
+    while let Some(frame) = decoder.next_frame()? {
+        frames.push(frame);
+    }
+    Ok(Image { info: decoder.info, frames })
+}
+
+/// Decodes the frames of an image one by one.
+pub struct Decoder<'a> {
+    data: Cow<'a, [u8]>,
+    header: ImageHeader,
+    info: Info,
+    options: Options,
+    preview_start: Option<usize>,
+    /// Where the next frame starts, or `None` at the end.
+    position: Option<usize>,
+    state: State,
+}
+
+impl<'a> Decoder<'a> {
+    /// Reads the headers of a file.
+    pub fn new(data: &'a [u8]) -> Result<Self> {
+        Self::with_options(data, Options::default())
+    }
+
+    /// Reads the headers of a file.
+    pub fn with_options(data: &'a [u8], mut options: Options) -> Result<Self> {
+        if options.threads == 0 {
+            options.threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        }
+        let container = container::parse(data)?;
+        let data = container.codestream;
+        let mut br = BitReader::new(&data);
+        let header = ImageHeader::parse(&mut br)?;
+        let icc = if header.want_icc { Some(icc::read(&mut br)?) } else { None };
+        br.align()?;
+        br.check()?;
+        let position = br.bit_pos() / 8;
+
+        let mut color = header.color;
+        let (mut icc, mut original_icc) = (icc, None);
+        let convertible = !matches!(color.space, ColorSpace::Unknown)
+            && color.transfer != TransferFunction::Unknown;
+        if header.xyb_encoded && (icc.is_some() || !convertible) {
+            original_icc = icc.take();
+            color = ColorEncoding { space: color.space, ..ColorEncoding::SRGB };
+            if color.space != ColorSpace::Gray {
+                color.space = ColorSpace::Rgb;
+            }
+        }
+        let swap = header.orientation > 4;
+        let oriented = |s: Size| if swap { (s.height, s.width) } else { (s.width, s.height) };
+        let (width, height) = oriented(header.size);
+        let info = Info {
+            width,
+            height,
+            intrinsic_size: header.intrinsic_size.map(oriented),
+            orientation: header.orientation,
+            bit_depth: header.bit_depth,
+            color,
+            icc,
+            original_icc,
+            extra_channels: header.extra_channels.clone(),
+            animation: header.animation,
+            preview_size: header.preview.map(oriented),
+            tone_mapping: header.tone_mapping,
+            exif: container.exif.map(<[u8]>::to_vec),
+            xml: container.xml.map(<[u8]>::to_vec),
+        };
+        let mut decoder = Decoder {
+            data,
+            header,
+            info,
+            options,
+            preview_start: None,
+            position: Some(position),
+            state: State::default(),
+        };
+        if decoder.header.preview.is_some() {
+            decoder.preview_start = Some(position);
+            let end = decoder.context().locate(position, decoder.header.preview)?.end;
+            decoder.position = Some(end);
+        }
+        Ok(decoder)
+    }
+
+    /// Properties of the image.
+    pub fn info(&self) -> &Info {
+        &self.info
+    }
+
+    fn context(&self) -> Context<'_> {
+        Context {
+            data: &self.data,
+            header: &self.header,
+            target: self.info.color,
+            threads: self.options.threads,
+            max_samples: self.options.max_samples,
+        }
+    }
+
+    /// Decodes the small preview that some files contain.
+    pub fn preview(&self) -> Result<Option<Frame>> {
+        let Some(start) = self.preview_start else { return Ok(None) };
+        let context = self.context();
+        let located = context.locate(start, self.header.preview)?;
+        let planes = context.decode(&located, &mut State::default(), self.header.preview)?;
+        Ok(planes.map(|planes| self.output(&located.header, planes)))
+    }
+
+    /// Decodes the next frame. Returns `None` after the last one.
+    pub fn next_frame(&mut self) -> Result<Option<Frame>> {
+        while let Some(start) = self.position.take() {
+            let mut state = std::mem::take(&mut self.state);
+            let context = self.context();
+            let located = context.locate(start, None)?;
+            let planes = context.decode(&located, &mut state, None)?;
+            let header = &located.header;
+            let frame = planes.map(|planes| self.output(header, planes));
+            self.state = state;
+            if !header.last {
+                self.position = Some(located.end);
+            }
+            if frame.is_some() {
+                return Ok(frame);
+            }
+            if header.last && header.kind != FrameKind::Regular {
+                return error::invalid("the last frame is not visible");
+            }
+        }
+        Ok(None)
+    }
+
+    fn output(
+        &self,
+        header: &headers::FrameHeader,
+        planes: std::sync::Arc<Vec<render::Plane>>,
+    ) -> Frame {
+        Frame::new(header, planes, &self.info, self.options.render_spot_colors)
+    }
+}
