@@ -3,10 +3,10 @@ name = "jxl-tracer"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-description = "A JPEG XL decoder in safe Rust with no dependencies"
+description = "A JPEG XL decoder and encoder in safe Rust with no dependencies"
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 repository = "https://github.com/Xzpy909/jxl-tracer"
-keywords = ["jpeg-xl", "jxl", "decoder", "image"]
+keywords = ["jpeg-xl", "jxl", "decoder", "encoder", "image"]
 categories = ["multimedia::images"]
 
 [dependencies]

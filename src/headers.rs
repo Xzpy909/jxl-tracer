@@ -217,6 +217,18 @@ pub struct Animation {
     pub(crate) timecodes: bool,
 }
 
+impl Animation {
+    /// An animation with `numerator / denominator` ticks per second that repeats forever.
+    pub fn new(numerator: u32, denominator: u32) -> Self {
+        Animation {
+            ticks_numerator: numerator,
+            ticks_denominator: denominator,
+            loops: 0,
+            timecodes: false,
+        }
+    }
+}
+
 /// Brightness information for HDR images.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToneMapping {
@@ -231,7 +243,7 @@ pub struct ToneMapping {
 }
 
 impl ToneMapping {
-    const DEFAULT: ToneMapping = ToneMapping {
+    pub(crate) const DEFAULT: ToneMapping = ToneMapping {
         intensity_target: 255.0,
         min_nits: 0.0,
         relative_to_max_display: false,
@@ -446,19 +458,20 @@ pub(crate) struct LoopFilter {
 }
 
 impl LoopFilter {
+    pub(crate) const DEFAULT: Self = LoopFilter {
+        gaborish: Some([[1.1 * 0.104_699_57, 1.1 * 0.055_680_54]; 3]),
+        epf_iterations: 2,
+        epf_sharp_lut: [0.0, 1.0 / 7.0, 2.0 / 7.0, 3.0 / 7.0, 4.0 / 7.0, 5.0 / 7.0, 6.0 / 7.0, 1.0],
+        epf_channel_scale: [40.0, 5.0, 3.5],
+        epf_quant_mul: 0.46,
+        epf_pass0_sigma_scale: 0.9,
+        epf_pass2_sigma_scale: 6.5,
+        epf_border_sad_mul: 2.0 / 3.0,
+        epf_sigma_for_modular: 1.0,
+    };
+
     fn parse(br: &mut BitReader, modular: bool) -> Result<Self> {
-        let gab = [1.1 * 0.104_699_57, 1.1 * 0.055_680_54];
-        let mut lf = LoopFilter {
-            gaborish: Some([gab; 3]),
-            epf_iterations: 2,
-            epf_sharp_lut: std::array::from_fn(|i| i as f32 / 7.0),
-            epf_channel_scale: [40.0, 5.0, 3.5],
-            epf_quant_mul: 0.46,
-            epf_pass0_sigma_scale: 0.9,
-            epf_pass2_sigma_scale: 6.5,
-            epf_border_sad_mul: 2.0 / 3.0,
-            epf_sigma_for_modular: 1.0,
-        };
+        let mut lf = Self::DEFAULT;
         if br.bool() {
             return Ok(lf);
         }

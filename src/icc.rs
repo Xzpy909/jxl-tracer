@@ -1,12 +1,12 @@
-//! Decoding of embedded ICC profiles.
+//! Embedded ICC profiles.
 
 use crate::bits::BitReader;
 use crate::entropy::Code;
 use crate::error::{invalid, Error, Result};
 
-const CONTEXTS: usize = 41;
-const HEADER_SIZE: usize = 128;
-const MAX_SIZE: u64 = 1 << 28;
+pub(crate) const CONTEXTS: usize = 41;
+pub(crate) const HEADER_SIZE: usize = 128;
+pub(crate) const MAX_SIZE: u64 = 1 << 28;
 
 /// Reads the profile that follows the image header.
 pub(crate) fn read(br: &mut BitReader) -> Result<Vec<u8>> {
@@ -27,14 +27,22 @@ pub(crate) fn read(br: &mut BitReader) -> Result<Vec<u8>> {
                 return invalid("ICC profile");
             }
         }
-        let context = if i <= 128 { 0 } else { 1 + kind1(b1) + kind2(b2) * 8 };
-        let byte = reader.read(br, context) as u8;
+        let byte = reader.read(br, context(i as usize, b1, b2)) as u8;
         data.push(byte);
         (b2, b1) = (b1, byte);
     }
     br.check()?;
     reader.finish()?;
     unpredict(&data)
+}
+
+/// Returns the context of byte `i`, which follows `b1`, which in turn follows `b2`.
+pub(crate) fn context(i: usize, b1: u8, b2: u8) -> usize {
+    if i <= HEADER_SIZE {
+        0
+    } else {
+        1 + kind1(b1) + kind2(b2) * 8
+    }
 }
 
 fn kind1(b: u8) -> usize {
@@ -95,24 +103,16 @@ impl<'a> Stream<'a> {
     }
 }
 
-const TAGS: [&[u8; 4]; 17] = [
+pub(crate) const TAGS: [&[u8; 4]; 17] = [
     b"cprt", b"wtpt", b"bkpt", b"rXYZ", b"gXYZ", b"bXYZ", b"kXYZ", b"rTRC", b"gTRC", b"bTRC",
     b"kTRC", b"chad", b"desc", b"chrm", b"dmnd", b"dmdd", b"lumi",
 ];
 
-const TYPES: [&[u8; 4]; 8] =
+pub(crate) const TYPES: [&[u8; 4]; 8] =
     [b"XYZ ", b"desc", b"text", b"mluc", b"para", b"curv", b"sf32", b"gbd "];
 
-fn unpredict(encoded: &[u8]) -> Result<Vec<u8>> {
-    let mut data = Stream(encoded);
-    let size = data.varint32()? as usize;
-    let command_size = data.varint32()?;
-    if size as u64 > MAX_SIZE || size + 65536 < encoded.len() {
-        return invalid("ICC profile size");
-    }
-    let mut commands = Stream(data.take(u64::from(command_size))?);
-    let mut out: Vec<u8> = Vec::new();
-
+/// What the header of a profile usually looks like.
+pub(crate) fn initial_header(size: usize) -> [u8; HEADER_SIZE] {
     let mut header = [0u8; HEADER_SIZE];
     header[..4].copy_from_slice(&(size as u32).to_be_bytes());
     header[8] = 4;
@@ -123,18 +123,37 @@ fn unpredict(encoded: &[u8]) -> Result<Vec<u8>> {
     header[73] = 1;
     header[78] = 211;
     header[79] = 45;
+    header
+}
+
+/// Improves the prediction when the first `i` bytes of a profile are known.
+pub(crate) fn predict_header(header: &mut [u8; HEADER_SIZE], known: &[u8], i: usize) {
+    match i {
+        8 => header[80..84].copy_from_slice(&known[4..8]),
+        41 if known[40] == b'A' => header[41..44].copy_from_slice(b"PPL"),
+        41 if known[40] == b'M' => header[41..44].copy_from_slice(b"SFT"),
+        42 if known[40..42] == *b"SG" => header[42..44].copy_from_slice(b"I "),
+        42 if known[40..42] == *b"SU" => header[42..44].copy_from_slice(b"NW"),
+        _ => {}
+    }
+}
+
+pub(crate) fn unpredict(encoded: &[u8]) -> Result<Vec<u8>> {
+    let mut data = Stream(encoded);
+    let size = data.varint32()? as usize;
+    let command_size = data.varint32()?;
+    if size as u64 > MAX_SIZE || size + 65536 < encoded.len() {
+        return invalid("ICC profile size");
+    }
+    let mut commands = Stream(data.take(u64::from(command_size))?);
+    let mut out: Vec<u8> = Vec::new();
+
+    let mut header = initial_header(size);
     for i in 0..HEADER_SIZE {
         if out.len() == size {
             break;
         }
-        match i {
-            8 => header[80..84].copy_from_slice(&out[4..8]),
-            41 if out[40] == b'A' => header[41..44].copy_from_slice(b"PPL"),
-            41 if out[40] == b'M' => header[41..44].copy_from_slice(b"SFT"),
-            42 if out[40..42] == *b"SG" => header[42..44].copy_from_slice(b"I "),
-            42 if out[40..42] == *b"SU" => header[42..44].copy_from_slice(b"NW"),
-            _ => {}
-        }
+        predict_header(&mut header, &out, i);
         out.push(data.byte()?.wrapping_add(header[i]));
     }
     if out.len() == size {

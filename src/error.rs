@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Why an image could not be decoded.
+/// Why an image could not be decoded or encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -14,6 +14,8 @@ pub enum Error {
     Unsupported(&'static str),
     /// The image is larger than the limit in [`crate::Options`].
     TooLarge,
+    /// The samples or options passed to the encoder make no sense.
+    InvalidInput(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -23,6 +25,7 @@ impl fmt::Display for Error {
             Error::Truncated => f.write_str("the file is incomplete"),
             Error::Invalid(what) => write!(f, "invalid JPEG XL data: {what}"),
             Error::Unsupported(what) => write!(f, "unsupported JPEG XL feature: {what}"),
+            Error::InvalidInput(what) => write!(f, "invalid input for the encoder: {what}"),
             Error::TooLarge => f.write_str("the image is larger than the configured limit"),
         }
     }

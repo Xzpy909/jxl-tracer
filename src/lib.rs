@@ -1,4 +1,4 @@
-//! A JPEG XL decoder written in safe Rust, without dependencies.
+//! A JPEG XL decoder and encoder written in safe Rust, without dependencies.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -13,6 +13,18 @@
 //!
 //! Animations can be decoded one frame at a time with a [`Decoder`].
 //!
+//! [`encode()`] makes lossless and lossy files, and an [`Encoder`] makes animations:
+//!
+//! ```
+//! use jxl_tracer::{encode, EncodeOptions, Layout};
+//!
+//! let (width, height) = (64, 48);
+//! let rgb = vec![200u8; width * height * 3];
+//! let lossless = encode(width, height, Layout::Rgb, &rgb, &EncodeOptions::lossless())?;
+//! let lossy = encode(width, height, Layout::Rgb, &rgb, &EncodeOptions::lossy(1.0))?;
+//! # Ok::<(), jxl_tracer::Error>(())
+//! ```
+//!
 //! # Colours
 //!
 //! Samples are in the colour space given by [`Info::color`], or by [`Info::icc`] if there is a
@@ -25,6 +37,7 @@
 mod bits;
 mod color;
 mod container;
+mod encode;
 mod entropy;
 mod error;
 mod frame;
@@ -46,6 +59,7 @@ pub use color::{
     Chromaticity, ColorEncoding, ColorSpace, Primaries, RenderingIntent, TransferFunction,
     WhitePoint,
 };
+pub use encode::{encode, Effort, EncodeOptions, Encoder, Layout, Quality, Samples};
 pub use error::{Error, Result};
 pub use headers::{Animation, BitDepth, ExtraChannelInfo, ExtraChannelKind, ToneMapping};
 pub use output::Frame;

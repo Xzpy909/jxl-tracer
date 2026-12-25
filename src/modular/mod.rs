@@ -1,6 +1,6 @@
 //! The Modular mode: integer channels coded with adaptive prediction trees.
 
-mod predict;
+pub(crate) mod predict;
 mod transform;
 
 use crate::bits::{unpack_signed, BitReader, Dist};
@@ -13,10 +13,10 @@ use predict::{
 use transform::Transform;
 
 /// Properties that do not refer to earlier channels.
-const BASE_PROPERTIES: usize = 16;
-const PROPERTY_GRADIENT: u16 = 9;
-const PROPERTY_WEIGHTED: u16 = 15;
-const TREE_CONTEXTS: usize = 6;
+pub(crate) const BASE_PROPERTIES: usize = 16;
+pub(crate) const PROPERTY_GRADIENT: u16 = 9;
+pub(crate) const PROPERTY_WEIGHTED: u16 = 15;
+pub(crate) const TREE_CONTEXTS: usize = 6;
 
 /// A plane of integers.
 #[derive(Clone, Debug, Default)]
@@ -43,11 +43,11 @@ impl Channel {
         self.data = vec![0; self.w * self.h];
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.w == 0 || self.h == 0
     }
 
-    fn same_layout(&self, other: &Channel) -> bool {
+    pub(crate) fn same_layout(&self, other: &Channel) -> bool {
         (self.w, self.h, self.hshift, self.vshift) == (other.w, other.h, other.hshift, other.vshift)
     }
 }
@@ -304,10 +304,7 @@ pub(crate) fn decode(
     global_tree: Option<&Tree>,
 ) -> Result<GroupHeader> {
     if image.channels.is_empty() {
-        return Ok(GroupHeader {
-            weighted: WeightedParams::parse(&mut BitReader::new(&[1])),
-            transforms: Vec::new(),
-        });
+        return Ok(GroupHeader { weighted: WeightedParams::DEFAULT, transforms: Vec::new() });
     }
     let use_global_tree = br.bool();
     let weighted = WeightedParams::parse(br);
@@ -371,11 +368,53 @@ fn reconstruct(leaf: &Leaf, residual: u32, prediction: i64) -> i32 {
 
 /// Splits the samples of a channel into row `y` and the up to two rows before it.
 #[inline(always)]
-fn rows(data: &mut [i32], w: usize, y: usize) -> (&mut [i32], &[i32], &[i32]) {
+pub(crate) fn rows(data: &mut [i32], w: usize, y: usize) -> (&mut [i32], &[i32], &[i32]) {
     let (before, rest) = data.split_at_mut(y * w);
     let north = if y > 0 { &before[(y - 1) * w..] } else { &[] };
     let north2 = if y > 1 { &before[(y - 2) * w..(y - 1) * w] } else { &[] };
     (&mut rest[..w], north, north2)
+}
+
+/// Sets the properties that depend on the neighbours. Those of the sample to the left still have
+/// to be there; `properties[9]` has to be 0 at the start of a row.
+#[inline(always)]
+pub(crate) fn fill_properties(properties: &mut [i32], x: usize, s: &Neighbours, error: i32) {
+    let p: &mut [i32; BASE_PROPERTIES - 3] =
+        (&mut properties[3..BASE_PROPERTIES]).try_into().unwrap_or_else(|_| unreachable!());
+    let previous_gradient = p[6];
+    let (nw, n, ne) = (s.nw as i32, s.n as i32, s.ne as i32);
+    let west = s.w as i32;
+    p[0] = x as i32;
+    p[1] = n.wrapping_abs();
+    p[2] = west.wrapping_abs();
+    p[3] = n;
+    p[4] = west;
+    p[5] = west.wrapping_sub(previous_gradient);
+    p[6] = west.wrapping_add(n).wrapping_sub(nw);
+    p[7] = west.wrapping_sub(nw);
+    p[8] = nw.wrapping_sub(n);
+    p[9] = n.wrapping_sub(ne);
+    p[10] = n.wrapping_sub(s.nn as i32);
+    p[11] = west.wrapping_sub(s.ww as i32);
+    p[12] = error;
+}
+
+/// The properties that look at the same place in an earlier channel.
+#[inline(always)]
+pub(crate) fn reference_properties(reference: &Channel, x: usize, y: usize) -> [i32; 4] {
+    let current = reference.row(y);
+    let value = i64::from(current[x]);
+    let left = if x > 0 { i64::from(current[x - 1]) } else { 0 };
+    let (mut top, mut top_left) = (left, left);
+    if y > 0 {
+        let above = reference.row(y - 1);
+        top = i64::from(above[x]);
+        if x > 0 {
+            top_left = i64::from(above[x - 1]);
+        }
+    }
+    let error = value - i64::from(clamped_gradient(left, top, top_left) as i32);
+    [value.abs() as i32, value as i32, error.abs() as i32, error as i32]
 }
 
 fn decode_channel(
@@ -470,50 +509,19 @@ fn decode_channel(
         let (row, north, north2) = rows(&mut channel.data, w, y);
         for x in 0..w {
             let s = Neighbours::get(row, north, north2, x);
-            let previous_gradient = properties[9];
-            let p: &mut [i32; BASE_PROPERTIES - 3] =
-                (&mut properties[3..BASE_PROPERTIES]).try_into().unwrap_or_else(|_| unreachable!());
-            let (nw, n, ne) = (s.nw as i32, s.n as i32, s.ne as i32);
-            let west = s.w as i32;
-            p[0] = x as i32;
-            p[1] = n.wrapping_abs();
-            p[2] = west.wrapping_abs();
-            p[3] = n;
-            p[4] = west;
-            p[5] = west.wrapping_sub(previous_gradient);
-            p[6] = west.wrapping_add(n).wrapping_sub(nw);
-            p[7] = west.wrapping_sub(nw);
-            p[8] = nw.wrapping_sub(n);
-            p[9] = n.wrapping_sub(ne);
-            p[10] = n.wrapping_sub(s.nn as i32);
-            p[11] = west.wrapping_sub(s.ww as i32);
-            let mut weighted_prediction = 0;
+            let mut guess = (0, 0);
             if let Some(state) = &mut state {
-                (weighted_prediction, p[12]) = state.predict(x, &s);
+                guess = state.predict(x, &s);
             }
+            fill_properties(&mut properties, x, &s, guess.1);
             for (reference, out) in
                 references.iter().zip(properties[BASE_PROPERTIES..].chunks_exact_mut(4))
             {
-                let current = reference.row(y);
-                let value = i64::from(current[x]);
-                let left = if x > 0 { i64::from(current[x - 1]) } else { 0 };
-                let (mut top, mut top_left) = (left, left);
-                if y > 0 {
-                    let above = reference.row(y - 1);
-                    top = i64::from(above[x]);
-                    if x > 0 {
-                        top_left = i64::from(above[x - 1]);
-                    }
-                }
-                let error = value - i64::from(clamped_gradient(left, top, top_left) as i32);
-                out[0] = value.abs() as i32;
-                out[1] = value as i32;
-                out[2] = error.abs() as i32;
-                out[3] = error as i32;
+                out.copy_from_slice(&reference_properties(reference, x, y));
             }
             let leaf = tree.find(&properties);
             let residual = reader.read_cluster(br, leaf.context as u8);
-            let prediction = predict(leaf.predictor, &s, weighted_prediction);
+            let prediction = predict(leaf.predictor, &s, guess.0);
             row[x] = reconstruct(&leaf, residual, prediction);
             if let Some(state) = &mut state {
                 state.update(x, row[x]);

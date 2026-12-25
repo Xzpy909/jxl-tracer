@@ -4,20 +4,20 @@ use crate::bits::BitReader;
 
 /// The samples around the one being decoded, named after compass directions.
 #[derive(Clone, Copy)]
-pub(super) struct Neighbours {
-    pub(super) w: i64,
-    pub(super) n: i64,
-    pub(super) nw: i64,
-    pub(super) ne: i64,
-    pub(super) ww: i64,
-    pub(super) nn: i64,
-    pub(super) nee: i64,
+pub(crate) struct Neighbours {
+    pub(crate) w: i64,
+    pub(crate) n: i64,
+    pub(crate) nw: i64,
+    pub(crate) ne: i64,
+    pub(crate) ww: i64,
+    pub(crate) nn: i64,
+    pub(crate) nee: i64,
 }
 
 impl Neighbours {
     /// `north` and `north2` are the previous rows; empty if there is none.
     #[inline(always)]
-    pub(super) fn get(row: &[i32], north: &[i32], north2: &[i32], x: usize) -> Self {
+    pub(crate) fn get(row: &[i32], north: &[i32], north2: &[i32], x: usize) -> Self {
         let at = |row: &[i32], i: usize| row.get(i).map(|&v| i64::from(v));
         let w = if x > 0 { i64::from(row[x - 1]) } else { at(north, 0).unwrap_or(0) };
         let n = at(north, x).unwrap_or(w);
@@ -30,13 +30,13 @@ impl Neighbours {
     }
 
     #[inline(always)]
-    pub(super) fn gradient(&self) -> i64 {
+    pub(crate) fn gradient(&self) -> i64 {
         clamped_gradient(self.n, self.w, self.nw)
     }
 }
 
 #[inline(always)]
-pub(super) fn clamped_gradient(n: i64, w: i64, nw: i64) -> i64 {
+pub(crate) fn clamped_gradient(n: i64, w: i64, nw: i64) -> i64 {
     let (min, max) = (n.min(w), n.max(w));
     if nw < min {
         max
@@ -47,14 +47,14 @@ pub(super) fn clamped_gradient(n: i64, w: i64, nw: i64) -> i64 {
     }
 }
 
-pub(super) const PREDICTOR_ZERO: u8 = 0;
-pub(super) const PREDICTOR_GRADIENT: u8 = 5;
-pub(super) const PREDICTOR_WEIGHTED: u8 = 6;
-pub(super) const PREDICTOR_COUNT: u32 = 14;
+pub(crate) const PREDICTOR_ZERO: u8 = 0;
+pub(crate) const PREDICTOR_GRADIENT: u8 = 5;
+pub(crate) const PREDICTOR_WEIGHTED: u8 = 6;
+pub(crate) const PREDICTOR_COUNT: u32 = 14;
 
 /// Applies a predictor. `weighted` is the result of the weighted predictor.
 #[inline(always)]
-pub(super) fn predict(predictor: u8, s: &Neighbours, weighted: i64) -> i64 {
+pub(crate) fn predict(predictor: u8, s: &Neighbours, weighted: i64) -> i64 {
     match predictor {
         1 => s.w,
         2 => s.n,
@@ -82,17 +82,20 @@ pub(super) fn predict(predictor: u8, s: &Neighbours, weighted: i64) -> i64 {
 
 /// Parameters of the weighted predictor.
 #[derive(Clone, Debug)]
-pub(super) struct WeightedParams {
-    p1: i64,
-    p2: i64,
-    p3: [i64; 5],
-    w: [u32; 4],
+pub(crate) struct WeightedParams {
+    pub(crate) p1: i64,
+    pub(crate) p2: i64,
+    pub(crate) p3: [i64; 5],
+    pub(crate) w: [u32; 4],
 }
 
 impl WeightedParams {
-    pub(super) fn parse(br: &mut BitReader) -> Self {
+    pub(crate) const DEFAULT: WeightedParams =
+        WeightedParams { p1: 16, p2: 10, p3: [7, 7, 7, 0, 0], w: [13, 12, 12, 12] };
+
+    pub(crate) fn parse(br: &mut BitReader) -> Self {
         if br.bool() {
-            return WeightedParams { p1: 16, p2: 10, p3: [7, 7, 7, 0, 0], w: [13, 12, 12, 12] };
+            return Self::DEFAULT;
         }
         let mut p = || i64::from(br.read(5));
         WeightedParams {
@@ -116,7 +119,7 @@ const RECIPROCALS: [u32; 64] = {
 };
 
 /// State of the weighted predictor, which learns from its errors in the previous row.
-pub(super) struct Weighted<'a> {
+pub(crate) struct Weighted<'a> {
     params: &'a WeightedParams,
     width: usize,
     /// Error of each of the four sub-predictors, for the previous and the current row.
@@ -128,7 +131,7 @@ pub(super) struct Weighted<'a> {
 }
 
 impl<'a> Weighted<'a> {
-    pub(super) fn new(params: &'a WeightedParams, width: usize) -> Self {
+    pub(crate) fn new(params: &'a WeightedParams, width: usize) -> Self {
         Weighted {
             params,
             width,
@@ -140,14 +143,14 @@ impl<'a> Weighted<'a> {
     }
 
     /// Has to be called before each row but the first.
-    pub(super) fn next_row(&mut self) {
+    pub(crate) fn next_row(&mut self) {
         self.errors.swap(0, 1);
         self.total.swap(0, 1);
     }
 
     /// Returns the prediction and the largest neighbouring error.
     #[inline(always)]
-    pub(super) fn predict(&mut self, x: usize, s: &Neighbours) -> (i64, i32) {
+    pub(crate) fn predict(&mut self, x: usize, s: &Neighbours) -> (i64, i32) {
         let ne = if x + 1 < self.width { x + 1 } else { x };
         let nw = x.saturating_sub(1);
         let p = self.params;
@@ -204,7 +207,7 @@ impl<'a> Weighted<'a> {
 
     /// Records the actual sample value.
     #[inline(always)]
-    pub(super) fn update(&mut self, x: usize, value: i32) {
+    pub(crate) fn update(&mut self, x: usize, value: i32) {
         let value = i64::from(value) << 3;
         self.total[1][x] = (self.prediction - value) as i32;
         let mut errors = [0u32; 4];

@@ -5,7 +5,15 @@ use crate::error::{invalid, Error, Result};
 
 use Dist::Bits;
 
-type Matrix = [[f32; 3]; 3];
+pub(crate) type Matrix = [[f32; 3]; 3];
+
+/// Luminance of the sRGB primaries.
+pub(crate) const LUMINANCES: [f32; 3] = [0.2126, 0.7152, 0.0722];
+/// From linear sRGB to what the receptors of the eye see; the inverse of the default
+/// `OpsinInverse::matrix`.
+pub(crate) const OPSIN_ABSORBANCE: Matrix =
+    [[0.3, 0.622, 0.078], [0.23, 0.692, 0.078], [0.243_422_69, 0.204_767_44, 0.551_809_87]];
+pub(crate) const OPSIN_BIAS: f32 = 0.003_793_073_3;
 
 /// What the colour channels stand for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,15 +270,15 @@ impl OpsinInverse {
     }
 }
 
-fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
+pub(crate) fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
 }
 
-fn apply(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn apply(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
 }
 
-fn invert(m: &Matrix) -> Result<Matrix> {
+pub(crate) fn invert(m: &Matrix) -> Result<Matrix> {
     let m = m.map(|row| row.map(f64::from));
     let cofactor = |r: usize, c: usize| {
         let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
@@ -292,7 +300,7 @@ fn white_xyz(white: Chromaticity) -> Result<[f32; 3]> {
 }
 
 /// Matrix from linear RGB to XYZ.
-fn rgb_to_xyz(primaries: [Chromaticity; 3], white: Chromaticity) -> Result<Matrix> {
+pub(crate) fn rgb_to_xyz(primaries: [Chromaticity; 3], white: Chromaticity) -> Result<Matrix> {
     let [r, g, b] = primaries;
     let m = [[r.x, g.x, b.x], [r.y, g.y, b.y], [1.0 - r.x - r.y, 1.0 - g.x - g.y, 1.0 - b.x - b.y]];
     let scale = apply(&invert(&m)?, white_xyz(white)?);
@@ -300,7 +308,7 @@ fn rgb_to_xyz(primaries: [Chromaticity; 3], white: Chromaticity) -> Result<Matri
 }
 
 /// Bradford adaptation from a white point to D50.
-fn adapt_to_d50(white: Chromaticity) -> Result<Matrix> {
+pub(crate) fn adapt_to_d50(white: Chromaticity) -> Result<Matrix> {
     const BRADFORD: Matrix =
         [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
     let from = apply(&BRADFORD, white_xyz(white)?);
@@ -310,6 +318,11 @@ fn adapt_to_d50(white: Chromaticity) -> Result<Matrix> {
     }
     let scaled: Matrix = std::array::from_fn(|i| BRADFORD[i].map(|v| v * to[i] / from[i]));
     Ok(multiply(&invert(&BRADFORD)?, &scaled))
+}
+
+/// The inverse of the HLG system gamma.
+pub(crate) fn hlg_exponent(intensity_target: f32) -> f32 {
+    (1.0 / 1.2) * 1.111f32.powf(-(intensity_target * 1e-3).log2())
 }
 
 /// Converts XYB samples to a colour encoding.
@@ -334,7 +347,7 @@ impl XybConverter {
             return Err(Error::Unsupported("transfer function"));
         }
         let mut matrix = opsin.matrix;
-        let mut luminances = [0.2126, 0.7152, 0.0722];
+        let mut luminances = LUMINANCES;
         if target.space == ColorSpace::Gray {
             matrix = multiply(&[luminances; 3], &matrix);
         } else if target.primaries != Primaries::Srgb || target.white_point != WhitePoint::D65 {
@@ -350,7 +363,7 @@ impl XybConverter {
         let scale = 255.0 / intensity_target;
         let mut hlg = None;
         if target.transfer == TransferFunction::Hlg {
-            let gamma = (1.0 / 1.2) * 1.111f32.powf(-(intensity_target * 1e-3).log2());
+            let gamma = hlg_exponent(intensity_target);
             if (gamma - 1.0).abs() > 0.01 {
                 hlg = Some((luminances, gamma - 1.0));
             }
@@ -379,7 +392,8 @@ impl XybConverter {
         if let Some((weights, exponent)) = self.hlg {
             for ((r, g), b) in xs.iter_mut().zip(ys.iter_mut()).zip(bs.iter_mut()) {
                 let luminance = weights[0] * *r + weights[1] * *g + weights[2] * *b;
-                let ratio = luminance.powf(exponent).min(1e9);
+                // Black, and rounding errors below it, have no useful ratio.
+                let ratio = if luminance > 0.0 { luminance.powf(exponent).min(1e9) } else { 1.0 };
                 for v in [r, g, b] {
                     *v *= ratio;
                 }
