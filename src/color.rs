@@ -184,7 +184,7 @@ impl ColorEncoding {
             }
             color.transfer = if br.bool() {
                 let gamma = br.read(24);
-                if gamma > 10_000_000 || gamma < 10_000_000 / 8192 {
+                if !(10_000_000 / 8192..=10_000_000).contains(&gamma) {
                     return invalid("gamma");
                 }
                 TransferFunction::Gamma(gamma as f32 * 1e-7)

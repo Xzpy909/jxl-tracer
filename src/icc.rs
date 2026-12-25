@@ -247,7 +247,7 @@ fn predict(commands: &mut Stream, data: &mut Stream, out: &mut Vec<u8>) -> Resul
         return invalid("ICC profile predictor");
     }
     let stride = if flags & 16 != 0 { commands.varint()? } else { width as u64 };
-    if stride < width as u64 || out.is_empty() || ((out.len() - 1) >> 2) as u64 <= stride - 1 {
+    if stride < width as u64 || out.is_empty() || (((out.len() - 1) >> 2) as u64) < stride {
         return invalid("ICC profile predictor");
     }
     let stride = stride as usize;

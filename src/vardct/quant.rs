@@ -101,6 +101,7 @@ fn interpolate(bands: &[f32], position: f32) -> f32 {
 
 /// How a table is described in the file.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Encoding {
     Identity([[f32; 3]; 3]),
     Dct2([[f32; 6]; 3]),

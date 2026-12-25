@@ -628,6 +628,7 @@ impl GroupDecoder<'_> {
 
 impl PassState<'_> {
     /// Adds the coefficients of a block to `out`.
+    #[allow(clippy::too_many_arguments)]
     fn read_block(
         &mut self,
         br: &mut BitReader,
@@ -646,7 +647,7 @@ impl PassState<'_> {
         let left = (x > 0).then(|| usize::from(nonzeros[y * GROUP + x - 1]));
         let top = (y > 0).then(|| usize::from(nonzeros[(y - 1) * GROUP + x]));
         let predicted = match (left, top) {
-            (Some(left), Some(top)) => (left + top + 1) / 2,
+            (Some(left), Some(top)) => (left + top).div_ceil(2),
             (Some(value), None) | (None, Some(value)) => value,
             (None, None) => 32,
         };

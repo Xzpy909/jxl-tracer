@@ -1,7 +1,7 @@
 //! Constant tables of the JPEG XL format.
 //!
 //! The values are taken from libjxl; see `LICENSE-libjxl`.
-#![allow(clippy::excessive_precision, clippy::unreadable_literal)]
+#![allow(clippy::approx_constant, clippy::excessive_precision, clippy::unreadable_literal)]
 
 /// Default kernel weights for 2x upsampling.
 pub(crate) const UPSAMPLING_WEIGHTS_2: [f32; 15] = [

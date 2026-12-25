@@ -510,7 +510,7 @@ impl FrameDecoder<'_> {
                 Plane::default()
             } else {
                 let (x, y) = shifts[c];
-                Plane::new(dims.blocks.width * 8 >> x, dims.blocks.height * 8 >> y)
+                Plane::new((dims.blocks.width * 8) >> x, (dims.blocks.height * 8) >> y)
             }
         });
         let decode_group = |readers: &mut [BitReader],
