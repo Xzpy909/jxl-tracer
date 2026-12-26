@@ -2,9 +2,10 @@
 
 use super::predict::{predict, Neighbours, Weighted, WeightedParams, PREDICTOR_COUNT};
 use super::predict::{PREDICTOR_WEIGHTED, PREDICTOR_ZERO};
-use super::{rows, Channel, Image};
+use super::{rows, Channel, Image, CHANNEL_COST};
 use crate::bits::{BitReader, Dist};
 use crate::error::{invalid, Error, Result};
+use crate::memory::Memory;
 use crate::par;
 use crate::tables::DELTA_PALETTE;
 
@@ -13,8 +14,6 @@ use Dist::{Bits, Val};
 /// More channels than any sensible file has after its transforms.
 const MAX_CHANNELS: usize = 1 << 16;
 const MAX_PALETTE_SAMPLES: usize = 1 << 26;
-/// Rows that are handed to a thread at once.
-const ROWS_PER_TASK: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Squeeze {
@@ -127,6 +126,12 @@ impl Transform {
         }
     }
 
+    /// Memory that the description of the transform takes up.
+    pub(super) fn cost(&self) -> usize {
+        let steps = if let Transform::Squeeze(steps) = self { steps.capacity() } else { 0 };
+        2 * size_of::<Transform>() + steps * size_of::<Squeeze>()
+    }
+
     pub(super) fn undo(
         &self,
         image: &mut Image,
@@ -152,7 +157,7 @@ fn undo_rct(image: &mut Image, begin: usize, kind: u32, threads: usize) -> Resul
     let w = image.channels[begin].w;
     let [a, b, c] = &mut image.channels[begin..begin + 3] else { unreachable!() };
     if mix != 0 && w > 0 {
-        let chunk = w * ROWS_PER_TASK;
+        let chunk = w * par::rows_per_task(w);
         let tasks = a
             .data
             .chunks_mut(chunk)
@@ -238,8 +243,9 @@ fn undo_palette(
     let bit_depth = image.bit_depth.min(24);
     let (w, h) = (indices.w, indices.h);
     let simple = deltas == 0 && predictor == PREDICTOR_ZERO;
+    let memory = &image.memory;
     let outputs = par::map(threads, count, |c| {
-        let mut data = vec![0i32; w * h];
+        let mut data = memory.zeros::<i32>(w * h)?;
         if w == 0 {
         } else if simple {
             for (out, &index) in data.iter_mut().zip(&indices.data) {
@@ -247,7 +253,10 @@ fn undo_palette(
                 *out = palette_value(&palette, index, c, bit_depth);
             }
         } else {
-            let mut state = (predictor == PREDICTOR_WEIGHTED).then(|| Weighted::new(weighted, w));
+            let mut state = match predictor {
+                PREDICTOR_WEIGHTED => Some(Weighted::with_memory(weighted, w, memory)?),
+                _ => None,
+            };
             for y in 0..h {
                 if let Some(state) = state.as_mut().filter(|_| y > 0) {
                     state.next_row();
@@ -267,8 +276,9 @@ fn undo_palette(
                 }
             }
         }
-        Channel { data, ..Channel::new(w, h, indices.hshift, indices.vshift) }
+        Ok(Channel { data, ..Channel::new(w, h, indices.hshift, indices.vshift) })
     });
+    let outputs = outputs.into_iter().collect::<Result<Vec<_>>>()?;
     image.meta = if begin + 1 >= image.meta { image.meta - 1 } else { image.meta + count - 2 };
     image.channels.splice(begin..begin, outputs);
     Ok(())
@@ -316,12 +326,13 @@ impl Squeeze {
             }
             image.meta += self.count;
         }
+        image.charge.grow(self.count * CHANNEL_COST)?;
         let mut residuals = Vec::with_capacity(self.count);
         for channel in &mut image.channels[self.begin..end] {
             if channel.is_empty() || channel.hshift > 30 || channel.vshift > 30 {
                 return invalid("squeeze of a tiny channel");
             }
-            let mut residual = channel.clone();
+            let mut residual = Channel::new(channel.w, channel.h, channel.hshift, channel.vshift);
             let (side, other, shift) = if self.horizontal {
                 (&mut channel.w, &mut residual.w, &mut channel.hshift)
             } else {
@@ -350,13 +361,13 @@ impl Squeeze {
             image.meta -= self.count;
         }
         let residuals: Vec<Channel> = image.channels.drain(at..at + self.count).collect();
-        for (channel, residual) in image.channels[self.begin..end].iter_mut().zip(&residuals) {
-            let result = if self.horizontal {
-                unsqueeze_horizontal(channel, residual, threads)
+        let memory = &image.memory;
+        for (channel, residual) in image.channels[self.begin..end].iter_mut().zip(residuals) {
+            *channel = if self.horizontal {
+                unsqueeze_horizontal(channel, &residual, threads, memory)?
             } else {
-                unsqueeze_vertical(channel, residual, threads)
+                unsqueeze_vertical(channel, &residual, threads, memory)?
             };
-            *channel = result.ok_or(Error::Invalid("squeezed channel sizes"))?;
         }
         Ok(())
     }
@@ -402,20 +413,26 @@ fn shift_down(shift: i32) -> i32 {
     }
 }
 
-fn unsqueeze_horizontal(average: &Channel, residual: &Channel, threads: usize) -> Option<Channel> {
+fn unsqueeze_horizontal(
+    average: &Channel,
+    residual: &Channel,
+    threads: usize,
+    memory: &Memory,
+) -> Result<Channel> {
     let w = average.w + residual.w;
     if average.w != w.div_ceil(2) || average.h != residual.h {
-        return None;
+        return invalid("squeezed channel sizes");
     }
     let mut out = Channel::new(w, average.h, shift_down(average.hshift), average.vshift);
-    out.allocate();
+    out.allocate(memory)?;
     if w == 0 {
-        return Some(out);
+        return Ok(out);
     }
-    let tasks = out.data.chunks_mut(w * ROWS_PER_TASK).enumerate().collect();
+    let rows_per_task = par::rows_per_task(w);
+    let tasks = out.data.chunks_mut(w * rows_per_task).enumerate().collect();
     par::for_each(threads, tasks, |(task, chunk): (usize, &mut [i32])| {
         for (i, row) in chunk.chunks_exact_mut(w).enumerate() {
-            let y = task * ROWS_PER_TASK + i;
+            let y = task * rows_per_task + i;
             let averages = average.row(y);
             let mut before = averages[0];
             let mut pairs = row.chunks_exact_mut(2);
@@ -431,22 +448,28 @@ fn unsqueeze_horizontal(average: &Channel, residual: &Channel, threads: usize) -
             }
         }
     });
-    Some(out)
+    Ok(out)
 }
 
-fn unsqueeze_vertical(average: &Channel, residual: &Channel, threads: usize) -> Option<Channel> {
+fn unsqueeze_vertical(
+    average: &Channel,
+    residual: &Channel,
+    threads: usize,
+    memory: &Memory,
+) -> Result<Channel> {
     let h = average.h + residual.h;
     if average.h != h.div_ceil(2) || average.w != residual.w {
-        return None;
+        return invalid("squeezed channel sizes");
     }
     let w = average.w;
     let mut out = Channel::new(w, h, average.hshift, shift_down(average.vshift));
-    out.allocate();
+    out.allocate(memory)?;
     if w == 0 {
-        return Some(out);
+        return Ok(out);
     }
     // Each pair of rows depends on the one above, so threads get blocks of columns.
     const COLUMNS: usize = 256;
+    let _charge = memory.list::<&mut [i32]>(w.div_ceil(COLUMNS) * (h + 4))?;
     let mut tasks: Vec<Vec<&mut [i32]>> =
         (0..w.div_ceil(COLUMNS)).map(|_| Vec::with_capacity(h)).collect();
     for row in out.data.chunks_exact_mut(w) {
@@ -476,5 +499,5 @@ fn unsqueeze_vertical(average: &Channel, residual: &Channel, threads: usize) -> 
             out[h - 1].copy_from_slice(&average.row(average.h - 1)[columns()]);
         }
     });
-    Some(out)
+    Ok(out)
 }

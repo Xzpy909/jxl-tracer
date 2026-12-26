@@ -280,7 +280,7 @@ impl Encoder {
                     largest: (1u32 << depth.bits.min(16)) - 1,
                     hide_transparent: !self.options.premultiplied_alpha,
                 };
-                let (patches, sections) = lossy::sections(&pixels, &settings, &mut header);
+                let (patches, sections) = lossy::sections(&pixels, &settings, &mut header)?;
                 if let Some(patches) = patches {
                     patches.write(&mut self.frames);
                 }

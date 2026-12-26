@@ -1,6 +1,8 @@
 //! Predictors of the Modular mode.
 
 use crate::bits::BitReader;
+use crate::error::Result;
+use crate::memory::{Charge, Memory};
 
 /// The samples around the one being decoded, named after compass directions.
 #[derive(Clone, Copy)]
@@ -128,6 +130,7 @@ pub(crate) struct Weighted<'a> {
     total: [Vec<i32>; 2],
     predictions: [i64; 4],
     prediction: i64,
+    _charge: Charge,
 }
 
 impl<'a> Weighted<'a> {
@@ -139,7 +142,18 @@ impl<'a> Weighted<'a> {
             total: [vec![0; width + 2], vec![0; width + 2]],
             predictions: [0; 4],
             prediction: 0,
+            _charge: Charge::default(),
         }
+    }
+
+    /// Like [`new`](Self::new), but accounts for the memory.
+    pub(crate) fn with_memory(
+        params: &'a WeightedParams,
+        width: usize,
+        memory: &Memory,
+    ) -> Result<Self> {
+        let charge = memory.list::<([u32; 4], i32)>(2 * (width + 2))?;
+        Ok(Weighted { _charge: charge, ..Self::new(params, width) })
     }
 
     /// Has to be called before each row but the first.

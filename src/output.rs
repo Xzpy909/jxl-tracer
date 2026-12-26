@@ -1,6 +1,8 @@
 //! Decoded frames and their conversion to common sample formats.
 
+use crate::error::Result;
 use crate::headers::{ExtraChannelInfo, ExtraChannelKind, FrameHeader};
+use crate::memory::{Buffer, Memory};
 use crate::render::Plane;
 use crate::{ColorSpace, Info};
 use std::sync::Arc;
@@ -35,8 +37,12 @@ impl Frame {
         planes: Arc<Vec<Plane>>,
         info: &Info,
         render_spot_colors: bool,
-    ) -> Self {
-        let mut planes = Arc::try_unwrap(planes).unwrap_or_else(|shared| (*shared).clone());
+        memory: &Memory,
+    ) -> Result<Self> {
+        let mut planes = match Arc::try_unwrap(planes) {
+            Ok(planes) => planes,
+            Err(shared) => shared.iter().map(|plane| plane.copy(memory)).collect::<Result<_>>()?,
+        };
         if render_spot_colors {
             for (i, channel) in info.extra_channels.iter().enumerate() {
                 if let ExtraChannelKind::SpotColor { rgb, solidity } = channel.kind {
@@ -53,18 +59,20 @@ impl Frame {
         let find =
             |test: &dyn Fn(&ExtraChannelInfo) -> bool| info.extra_channels.iter().position(test);
         let alpha = find(&ExtraChannelInfo::is_alpha);
-        let mut size = (0, 0);
-        let mut planes = planes.into_iter().map(|plane| {
-            let (w, h, data) = orient(plane, info.orientation);
-            size = (w, h);
-            data
-        });
-        let mut color: Vec<_> = planes.by_ref().take(3).collect();
-        let extra = planes.collect();
         if info.color.space == ColorSpace::Gray {
-            color.truncate(1);
+            planes.drain(1..3);
         }
-        Frame {
+        let mut size = (0, 0);
+        let mut rotated = Vec::with_capacity(planes.len());
+        for plane in planes {
+            let (w, h, data) = orient(plane, info.orientation, memory)?;
+            size = (w, h);
+            rotated.push(data);
+        }
+        // From here on, the memory belongs to the caller.
+        let mut color: Vec<_> = rotated.into_iter().map(Buffer::into_vec).collect();
+        let extra = color.split_off(color.len() - info.extra_channels.len());
+        Ok(Frame {
             width: size.0,
             height: size.1,
             color,
@@ -74,7 +82,13 @@ impl Frame {
             name: header.name.clone(),
             alpha: alpha.map(|i| (i, info.extra_channels[i].is_premultiplied())),
             black: find(&|channel| channel.kind == ExtraChannelKind::Black),
-        }
+        })
+    }
+
+    /// Number of bytes that the samples take up.
+    pub(crate) fn bytes(&self) -> usize {
+        let samples: usize = self.color.iter().chain(&self.extra).map(Vec::capacity).sum();
+        samples * size_of::<f32>()
     }
 
     /// Returns red, green, blue and alpha of each pixel with 8 bits per sample.
@@ -118,28 +132,28 @@ impl Frame {
 }
 
 /// Applies an Exif orientation. Returns the new width, height and samples.
-fn orient(plane: Plane, orientation: u32) -> (usize, usize, Vec<f32>) {
+fn orient(plane: Plane, orientation: u32, memory: &Memory) -> Result<(usize, usize, Buffer<f32>)> {
     let Plane { w, h, data } = plane;
     if orientation <= 1 || data.is_empty() {
-        return (w, h, data);
+        return Ok((w, h, data));
     }
-    let mut out = Vec::with_capacity(data.len());
-    let rows = data.chunks_exact(w);
-    match orientation {
-        2 => rows.for_each(|row| out.extend(row.iter().rev())),
-        3 => out.extend(data.iter().rev()),
-        4 => rows.rev().for_each(|row| out.extend_from_slice(row)),
-        _ => {
-            for x in 0..w {
-                let x = if matches!(orientation, 5 | 6) { x } else { w - 1 - x };
-                if matches!(orientation, 5 | 8) {
-                    out.extend((0..h).map(|y| data[y * w + x]));
-                } else {
-                    out.extend((0..h).rev().map(|y| data[y * w + x]));
-                }
+    let mut out = memory.zeros(data.len())?;
+    if orientation <= 4 {
+        for (y, out) in out.chunks_exact_mut(w).enumerate() {
+            let y = if orientation == 2 { y } else { h - 1 - y };
+            out.copy_from_slice(&data[y * w..][..w]);
+            if orientation != 4 {
+                out.reverse();
             }
-            return (h, w, out);
+        }
+        return Ok((w, h, out));
+    }
+    for (x, out) in out.chunks_exact_mut(h).enumerate() {
+        let x = if matches!(orientation, 5 | 6) { x } else { w - 1 - x };
+        for (y, out) in out.iter_mut().enumerate() {
+            let y = if matches!(orientation, 5 | 8) { y } else { h - 1 - y };
+            *out = data[y * w + x];
         }
     }
-    (w, h, out)
+    Ok((h, w, out))
 }

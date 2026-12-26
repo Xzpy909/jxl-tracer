@@ -3,6 +3,7 @@
 use super::strategy::Strategy;
 use crate::bits::BitReader;
 use crate::error::{invalid, Result};
+use crate::memory::{Buffer, Charge, Memory};
 use crate::modular;
 use crate::tables::*;
 use std::sync::OnceLock;
@@ -109,7 +110,7 @@ enum Encoding {
     Dct4x8([f32; 3], Bands),
     Afv([[f32; 9]; 3], Bands, Bands),
     Dct(Bands),
-    Raw(f32, Vec<i32>),
+    Raw(f32, Buffer<i32>),
 }
 
 fn library(table: usize) -> Encoding {
@@ -162,6 +163,7 @@ impl Encoding {
         table: usize,
         stream: usize,
         tree: Option<&modular::Tree>,
+        memory: &Memory,
     ) -> Result<Option<Self>> {
         let mode = br.read(3);
         if (1..=5).contains(&mode) && SIZES[table] != (1, 1) {
@@ -184,13 +186,14 @@ impl Encoding {
                     return invalid("quantisation table denominator");
                 }
                 let (short, long) = SIZES[table];
-                let channel = modular::Channel::new(8 * short, 8 * long, 0, 0);
-                let mut image =
-                    modular::Image { channels: vec![channel; 3], meta: 0, bit_depth: 8 };
+                let channel = |_| modular::Channel::new(8 * short, 8 * long, 0, 0);
+                let mut image = modular::Image::new((0..3).map(channel).collect(), 8, memory)?;
                 modular::decode(br, &mut image, stream, usize::MAX, tree)?
                     .undo_transforms(&mut image, 1)?;
-                let values: Vec<i32> =
-                    image.channels.iter().flat_map(|c| c.data.iter().copied()).collect();
+                let mut values = memory.empty();
+                for channel in &image.channels {
+                    values.extend_from_slice(&channel.data)?;
+                }
                 if values.iter().any(|&value| value <= 0) {
                     return invalid("quantisation table value");
                 }
@@ -304,6 +307,7 @@ fn afv_table(weights: &[f32; 9], table_4x8: &[f32], table_4x4: &[f32]) -> Result
 pub(crate) struct QuantTables {
     /// Tables that the file defines.
     custom: Vec<Option<Vec<f32>>>,
+    _charge: Charge,
 }
 
 impl QuantTables {
@@ -313,24 +317,29 @@ impl QuantTables {
         first_stream: usize,
         tree: Option<&modular::Tree>,
         used: impl Fn(usize) -> bool,
+        memory: &Memory,
     ) -> Result<Self> {
         let mut custom = vec![];
+        let mut charge = memory.charge(0)?;
         if !br.bool() {
-            for table in 0..TABLES {
-                let encoding = Encoding::parse(br, table, first_stream + table, tree)?;
+            for (table, (short, long)) in SIZES.into_iter().enumerate() {
+                let encoding = Encoding::parse(br, table, first_stream + table, tree, memory)?;
                 custom.push(match encoding {
-                    Some(encoding) if used(table) => Some(encoding.compute(table)?),
+                    Some(encoding) if used(table) => {
+                        charge.grow(3 * 64 * short * long * size_of::<f32>())?;
+                        Some(encoding.compute(table)?)
+                    }
                     _ => None,
                 });
             }
         }
         custom.resize(TABLES, None);
-        Ok(QuantTables { custom })
+        Ok(QuantTables { custom, _charge: charge })
     }
 
     /// The tables that apply if the file doesn't define any.
     pub(crate) fn library() -> Self {
-        QuantTables { custom: vec![None; TABLES] }
+        QuantTables { custom: vec![None; TABLES], _charge: Charge::default() }
     }
 
     /// Factors for all coefficients of channel 0, then of 1, then of 2.

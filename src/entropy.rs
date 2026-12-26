@@ -2,6 +2,7 @@
 
 use crate::bits::{ceil_log2, BitReader, Dist};
 use crate::error::{invalid, Error, Result};
+use crate::memory::{Buffer, Charge, Memory};
 use crate::tables::SPECIAL_DISTANCES;
 
 pub(crate) const ANS_LOG_TAB_SIZE: u32 = 12;
@@ -117,7 +118,9 @@ impl Huffman {
                 *slot = (*slot).max(len - root);
             }
         }
-        let mut table = vec![(0u8, 0u16); 1 << root];
+        let second: usize = sub_bits.iter().filter(|&&bits| bits > 0).map(|bits| 1 << bits).sum();
+        let mut table = Vec::with_capacity((1 << root) + second);
+        table.resize(1 << root, (0u8, 0u16));
         for (slot, &bits) in sub_bits.iter().enumerate() {
             if bits > 0 {
                 table[slot] = ((root + bits) as u8, table.len() as u16);
@@ -284,13 +287,16 @@ struct Lz77 {
 
 /// The codes of one entropy coded stream.
 pub(crate) struct Code {
-    context_map: Vec<u8>,
+    context_map: Buffer<u8>,
     configs: Vec<UintConfig>,
     lz77: Option<Lz77>,
     /// Prefix codes; empty when ANS is used.
     huffman: Vec<Huffman>,
     alias: Vec<AliasEntry>,
     log_alpha: u32,
+    memory: Memory,
+    /// Accounts for the tables.
+    _charge: Charge,
 }
 
 fn var_len(br: &mut BitReader, bits: u32) -> u32 {
@@ -302,11 +308,16 @@ fn var_len(br: &mut BitReader, bits: u32) -> u32 {
 }
 
 impl Code {
-    pub(crate) fn parse(br: &mut BitReader, contexts: usize) -> Result<Self> {
-        Self::parse_nested(br, contexts, true)
+    pub(crate) fn parse(br: &mut BitReader, contexts: usize, memory: &Memory) -> Result<Self> {
+        Self::parse_nested(br, contexts, true, memory)
     }
 
-    fn parse_nested(br: &mut BitReader, mut contexts: usize, allow_lz77: bool) -> Result<Self> {
+    fn parse_nested(
+        br: &mut BitReader,
+        mut contexts: usize,
+        allow_lz77: bool,
+        memory: &Memory,
+    ) -> Result<Self> {
         let mut lz77 = None;
         if br.bool() {
             if !allow_lz77 {
@@ -320,8 +331,11 @@ impl Code {
             contexts += 1;
             lz77 = Some(Lz77 { min_symbol, min_length, length_config, distance_cluster: 0 });
         }
-        let (context_map, clusters) =
-            if contexts > 1 { parse_context_map(br, contexts)? } else { (vec![0], 1) };
+        let (context_map, clusters) = if contexts > 1 {
+            parse_context_map(br, contexts, memory)?
+        } else {
+            (memory.zeros(1)?, 1)
+        };
         if let Some(lz77) = &mut lz77 {
             lz77.distance_cluster = context_map[contexts - 1];
         }
@@ -331,6 +345,7 @@ impl Code {
             (0..clusters).map(|_| UintConfig::parse(br, log_alpha)).collect::<Result<Vec<_>>>()?;
         let mut huffman = Vec::new();
         let mut alias = Vec::new();
+        let mut charge = memory.charge(0)?;
         if prefix {
             let sizes: Vec<usize> = (0..clusters).map(|_| var_len(br, 4) as usize + 1).collect();
             for size in sizes {
@@ -338,10 +353,15 @@ impl Code {
                     return invalid("prefix alphabet is too large");
                 }
                 br.check()?;
-                huffman.push(if size > 1 { Huffman::parse(br, size)? } else { Huffman::single(0) });
+                // Lists of lengths and codes that building the table needs
+                let _lists = memory.charge(20 * size)?;
+                let code = if size > 1 { Huffman::parse(br, size)? } else { Huffman::single(0) };
+                charge.grow(code.table.len() * size_of::<(u8, u16)>())?;
+                huffman.push(code);
             }
         } else {
-            alias.reserve(clusters << log_alpha);
+            charge.grow((clusters << log_alpha) * size_of::<AliasEntry>())?;
+            alias.reserve_exact(clusters << log_alpha);
             for _ in 0..clusters {
                 br.check()?;
                 let counts = parse_histogram(br)?;
@@ -349,7 +369,16 @@ impl Code {
             }
         }
         br.check()?;
-        Ok(Code { context_map, configs, lz77, huffman, alias, log_alpha })
+        Ok(Code {
+            context_map,
+            configs,
+            lz77,
+            huffman,
+            alias,
+            log_alpha,
+            memory: memory.clone(),
+            _charge: charge,
+        })
     }
 
     /// Cluster of a context, for use with [`Reader::read_cluster`].
@@ -375,7 +404,7 @@ impl Code {
             code: self,
             state,
             width: width.min(i32::MAX as usize / 16) as i64,
-            window: Vec::new(),
+            window: self.memory.empty(),
             decoded: 0,
             to_copy: 0,
             copy_pos: 0,
@@ -384,8 +413,12 @@ impl Code {
     }
 }
 
-pub(crate) fn parse_context_map(br: &mut BitReader, contexts: usize) -> Result<(Vec<u8>, usize)> {
-    let mut map = vec![0u8; contexts];
+pub(crate) fn parse_context_map(
+    br: &mut BitReader,
+    contexts: usize,
+    memory: &Memory,
+) -> Result<(Buffer<u8>, usize)> {
+    let mut map = memory.zeros::<u8>(contexts)?;
     if br.bool() {
         let bits = br.read(2);
         if bits != 0 {
@@ -395,7 +428,7 @@ pub(crate) fn parse_context_map(br: &mut BitReader, contexts: usize) -> Result<(
         }
     } else {
         let move_to_front = br.bool();
-        let code = Code::parse_nested(br, 1, contexts > 2)?;
+        let code = Code::parse_nested(br, 1, contexts > 2, memory)?;
         let mut reader = code.reader(br, 0);
         for entry in &mut map {
             let value = reader.read(br, 0);
@@ -607,7 +640,7 @@ pub(crate) struct Reader<'c> {
     state: u32,
     width: i64,
     /// The last decoded values, as a ring buffer once it is full. Only kept with LZ77.
-    window: Vec<u32>,
+    window: Buffer<u32>,
     decoded: usize,
     to_copy: u32,
     copy_pos: usize,
@@ -702,7 +735,8 @@ impl Reader<'_> {
     #[inline]
     fn push(&mut self, value: u32) {
         if self.window.len() < LZ77_WINDOW {
-            self.window.push(value);
+            // Without memory for the window, the rest of the stream can't be decoded.
+            self.damaged |= self.window.push(value).is_err();
         } else {
             self.window[self.decoded % LZ77_WINDOW] = value;
         }
@@ -743,7 +777,11 @@ impl Reader<'_> {
 /// Number of contexts of a permutation.
 pub(crate) const PERMUTATION_CONTEXTS: usize = 8;
 
-/// Reads a permutation of `size` elements that keeps the first `skip` in place.
+/// Memory that [`read_permutation`] needs for each element, including the result.
+pub(crate) const PERMUTATION_COST: usize = 16;
+
+/// Reads a permutation of `size` elements that keeps the first `skip` in place. The caller has to
+/// account for the memory.
 pub(crate) fn read_permutation(
     br: &mut BitReader,
     reader: &mut Reader,
@@ -765,8 +803,8 @@ pub(crate) fn read_permutation(
         lehmer.push(last);
     }
     br.check()?;
-    let mut order: Vec<u32> = (0..skip as u32).collect();
-    order.reserve(size - skip);
+    let mut order: Vec<u32> = Vec::with_capacity(size);
+    order.extend(0..skip as u32);
     // Finding the n-th unused element with a Fenwick tree of the unused ones.
     let n = size - skip;
     let mut tree: Vec<u32> = (0..=n).map(|i| (i & i.wrapping_neg()) as u32).collect();

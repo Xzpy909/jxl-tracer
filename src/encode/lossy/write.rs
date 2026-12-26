@@ -163,7 +163,7 @@ fn write_lf(
     let mut channels: Vec<Channel> = Vec::with_capacity(3);
     for c in [1, 0, 2] {
         let mut channel = Channel::new(area.w, area.h, 0, 0);
-        channel.data = vec![0; area.w * area.h];
+        channel.data = vec![0; area.w * area.h].into();
         let mut weighted = Weighted::new(&WeightedParams::DEFAULT, area.w);
         for y in 0..area.h {
             if y > 0 {
@@ -199,7 +199,8 @@ fn write_lf(
     if effort == Effort::Best {
         let [a, b] = [LF, LF_ALTERNATIVE].map(|settings| {
             let mut out = BitWriter::default();
-            modular::write(channels.clone(), 0, &settings, &mut out);
+            let copy = |c: &Channel| c.crop(Region { x: 0, y: 0, w: c.w, h: c.h });
+            modular::write(channels.iter().map(copy).collect(), 0, &settings, &mut out);
             out
         });
         out.append(if a.len() <= b.len() { &a } else { &b });
@@ -213,7 +214,7 @@ fn write_metadata(blocks: &Blocks, area: Region, out: &mut BitWriter) {
     let tiles = |values: &[i8]| {
         let side = LF_GROUP / super::TILE;
         let all = Channel {
-            data: values.iter().map(|&v| i32::from(v)).collect(),
+            data: values.iter().map(|&v| i32::from(v)).collect::<Vec<_>>().into(),
             ..Channel::new(blocks.tiles_per_row(), values.len() / blocks.tiles_per_row(), 0, 0)
         };
         let (x, y) = (area.x / super::TILE, area.y / super::TILE);
@@ -232,11 +233,12 @@ fn write_metadata(blocks: &Blocks, area: Region, out: &mut BitWriter) {
     sharpness.data = (area.y..area.y + area.h)
         .flat_map(|y| &blocks.sharpness[y * blocks.w + area.x..][..area.w])
         .map(|&v| i32::from(v))
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     let channels = vec![
         tiles(&blocks.x_from_y),
         tiles(&blocks.b_from_y),
-        Channel { data: kinds, ..Channel::new(count, 2, 0, 0) },
+        Channel { data: kinds.into(), ..Channel::new(count, 2, 0, 0) },
         sharpness,
     ];
     modular::write(channels, 0, &METADATA, out);

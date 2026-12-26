@@ -3,20 +3,21 @@
 use crate::bits::BitReader;
 use crate::entropy::Code;
 use crate::error::{invalid, Error, Result};
+use crate::memory::{Buffer, Memory};
 
 pub(crate) const CONTEXTS: usize = 41;
 pub(crate) const HEADER_SIZE: usize = 128;
 pub(crate) const MAX_SIZE: u64 = 1 << 28;
 
 /// Reads the profile that follows the image header.
-pub(crate) fn read(br: &mut BitReader) -> Result<Vec<u8>> {
+pub(crate) fn read(br: &mut BitReader, memory: &Memory) -> Result<Buffer<u8>> {
     let size = br.u64();
     if size > MAX_SIZE {
         return invalid("ICC profile is too large");
     }
-    let code = Code::parse(br, CONTEXTS)?;
+    let code = Code::parse(br, CONTEXTS, memory)?;
     let mut reader = code.reader(br, 0);
-    let mut data: Vec<u8> = Vec::new();
+    let mut data = memory.empty::<u8>();
     let start = br.bit_pos();
     let (mut b1, mut b2) = (0u8, 0u8);
     for i in 0..size {
@@ -28,12 +29,12 @@ pub(crate) fn read(br: &mut BitReader) -> Result<Vec<u8>> {
             }
         }
         let byte = reader.read(br, context(i as usize, b1, b2)) as u8;
-        data.push(byte);
+        data.push(byte)?;
         (b2, b1) = (b1, byte);
     }
     br.check()?;
     reader.finish()?;
-    unpredict(&data)
+    unpredict(&data, memory)
 }
 
 /// Returns the context of byte `i`, which follows `b1`, which in turn follows `b2`.
@@ -138,7 +139,7 @@ pub(crate) fn predict_header(header: &mut [u8; HEADER_SIZE], known: &[u8], i: us
     }
 }
 
-pub(crate) fn unpredict(encoded: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unpredict(encoded: &[u8], memory: &Memory) -> Result<Buffer<u8>> {
     let mut data = Stream(encoded);
     let size = data.varint32()? as usize;
     let command_size = data.varint32()?;
@@ -146,7 +147,7 @@ pub(crate) fn unpredict(encoded: &[u8]) -> Result<Vec<u8>> {
         return invalid("ICC profile size");
     }
     let mut commands = Stream(data.take(u64::from(command_size))?);
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = memory.empty::<u8>();
 
     let mut header = initial_header(size);
     for i in 0..HEADER_SIZE {
@@ -154,7 +155,7 @@ pub(crate) fn unpredict(encoded: &[u8]) -> Result<Vec<u8>> {
             break;
         }
         predict_header(&mut header, &out, i);
-        out.push(data.byte()?.wrapping_add(header[i]));
+        out.push(data.byte()?.wrapping_add(header[i]))?;
     }
     if out.len() == size {
         return if commands.0.is_empty() && data.0.is_empty() {
@@ -175,20 +176,21 @@ pub(crate) fn unpredict(encoded: &[u8]) -> Result<Vec<u8>> {
         match commands.byte()? {
             1 => {
                 let n = commands.varint()?;
-                out.extend_from_slice(data.take(n)?);
+                out.extend_from_slice(data.take(n)?)?;
             }
             command @ (2 | 3) => {
                 let n = commands.varint()?;
-                out.extend(shuffle(data.take(n)?, if command == 2 { 2 } else { 4 }));
+                let width = if command == 2 { 2 } else { 4 };
+                shuffle(data.take(n)?, width).try_for_each(|byte| out.push(byte))?;
             }
             4 => predict(&mut commands, &mut data, &mut out)?,
             10 => {
-                out.extend_from_slice(b"XYZ \0\0\0\0");
-                out.extend_from_slice(data.take(12)?);
+                out.extend_from_slice(b"XYZ \0\0\0\0")?;
+                out.extend_from_slice(data.take(12)?)?;
             }
             command @ 16..=23 => {
-                out.extend_from_slice(TYPES[command as usize - 16]);
-                out.extend_from_slice(&[0; 4]);
+                out.extend_from_slice(TYPES[command as usize - 16])?;
+                out.extend_from_slice(&[0; 4])?;
             }
             _ => return invalid("ICC profile command"),
         }
@@ -202,20 +204,19 @@ pub(crate) fn unpredict(encoded: &[u8]) -> Result<Vec<u8>> {
 fn read_tags(
     commands: &mut Stream,
     data: &mut Stream,
-    out: &mut Vec<u8>,
+    out: &mut Buffer<u8>,
     count: u64,
     size: usize,
 ) -> Result<()> {
     let overflow = || Error::Invalid("ICC profile tag");
     let count = u32::try_from(count).map_err(|_| overflow())?;
-    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&count.to_be_bytes())?;
     let mut start = u64::from(count) * 12 + HEADER_SIZE as u64;
     let mut length = 0u32;
-    let push = |out: &mut Vec<u8>, tag: &[u8], start: u64, length: u32| -> Result<()> {
-        out.extend_from_slice(tag);
-        out.extend_from_slice(&u32::try_from(start).map_err(|_| overflow())?.to_be_bytes());
-        out.extend_from_slice(&length.to_be_bytes());
-        Ok(())
+    let push = |out: &mut Buffer<u8>, tag: &[u8], start: u64, length: u32| -> Result<()> {
+        out.extend_from_slice(tag)?;
+        out.extend_from_slice(&u32::try_from(start).map_err(|_| overflow())?.to_be_bytes())?;
+        out.extend_from_slice(&length.to_be_bytes())
     };
     while !commands.0.is_empty() {
         if out.len() > size {
@@ -258,7 +259,7 @@ fn shuffle(data: &[u8], width: usize) -> impl Iterator<Item = u8> + '_ {
     (0..height).flat_map(move |row| data[row..].iter().step_by(height.max(1)).copied())
 }
 
-fn predict(commands: &mut Stream, data: &mut Stream, out: &mut Vec<u8>) -> Result<()> {
+fn predict(commands: &mut Stream, data: &mut Stream, out: &mut Buffer<u8>) -> Result<()> {
     let flags = commands.byte()?;
     let width = (flags & 3) as usize + 1;
     let order = (flags >> 2) & 3;
@@ -287,7 +288,7 @@ fn predict(commands: &mut Stream, data: &mut Stream, out: &mut Vec<u8>) -> Resul
             _ => p1.wrapping_sub(p2).wrapping_mul(3).wrapping_add(p3),
         };
         let shift = 8 * (width - 1 - i % width);
-        out.push(byte.wrapping_add((predicted >> shift) as u8));
+        out.push(byte.wrapping_add((predicted >> shift) as u8))?;
     }
     Ok(())
 }

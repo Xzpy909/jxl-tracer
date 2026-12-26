@@ -6,6 +6,7 @@ mod transform;
 use crate::bits::{unpack_signed, BitReader, Dist};
 use crate::entropy::{Code, Reader};
 use crate::error::{invalid, Error, Result};
+use crate::memory::{Buffer, Charge, Memory};
 use predict::{
     clamped_gradient, predict, Neighbours, Weighted, WeightedParams, PREDICTOR_COUNT,
     PREDICTOR_GRADIENT, PREDICTOR_WEIGHTED, PREDICTOR_ZERO,
@@ -19,28 +20,29 @@ pub(crate) const PROPERTY_WEIGHTED: u16 = 15;
 pub(crate) const TREE_CONTEXTS: usize = 6;
 
 /// A plane of integers.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Channel {
     pub(crate) w: usize,
     pub(crate) h: usize,
     /// Log2 of the subsampling; -1 for channels that are not part of the picture.
     pub(crate) hshift: i32,
     pub(crate) vshift: i32,
-    pub(crate) data: Vec<i32>,
+    pub(crate) data: Buffer<i32>,
 }
 
 impl Channel {
     /// Describes a channel; its samples get allocated when decoding starts.
     pub(crate) fn new(w: usize, h: usize, hshift: i32, vshift: i32) -> Self {
-        Channel { w, h, hshift, vshift, data: Vec::new() }
+        Channel { w, h, hshift, vshift, data: Buffer::default() }
     }
 
     pub(crate) fn row(&self, y: usize) -> &[i32] {
         &self.data[y * self.w..][..self.w]
     }
 
-    fn allocate(&mut self) {
-        self.data = vec![0; self.w * self.h];
+    fn allocate(&mut self, memory: &Memory) -> Result<()> {
+        self.data = memory.zeros(self.w.saturating_mul(self.h))?;
+        Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -52,13 +54,27 @@ impl Channel {
     }
 }
 
+/// Memory for the description of a channel, in all the lists that it appears in.
+const CHANNEL_COST: usize = 4 * size_of::<Channel>();
+
 /// A set of channels that are coded together.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Image {
     pub(crate) channels: Vec<Channel>,
     /// Number of leading channels that hold palettes instead of samples.
     pub(crate) meta: usize,
     pub(crate) bit_depth: u32,
+    /// Where the samples get their memory from.
+    memory: Memory,
+    /// Accounts for the list of channels and the transforms.
+    charge: Charge,
+}
+
+impl Image {
+    pub(crate) fn new(channels: Vec<Channel>, bit_depth: u32, memory: &Memory) -> Result<Self> {
+        let charge = memory.charge(channels.len() * CHANNEL_COST)?;
+        Ok(Image { channels, meta: 0, bit_depth, memory: memory.clone(), charge })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,22 +99,22 @@ enum Node {
 
 /// A decision tree together with the entropy code of its leaves.
 pub(crate) struct Tree {
-    nodes: Vec<Node>,
+    nodes: Buffer<Node>,
     code: Code,
 }
 
 impl Tree {
-    pub(crate) fn parse(br: &mut BitReader, max_nodes: usize) -> Result<Self> {
-        let nodes = parse_nodes(br, max_nodes.min(1 << 22))?;
-        let code = Code::parse(br, nodes.len().div_ceil(2))?;
+    pub(crate) fn parse(br: &mut BitReader, max_nodes: usize, memory: &Memory) -> Result<Self> {
+        let nodes = parse_nodes(br, max_nodes.min(1 << 22), memory)?;
+        let code = Code::parse(br, nodes.len().div_ceil(2), memory)?;
         Ok(Tree { nodes, code })
     }
 }
 
-fn parse_nodes(br: &mut BitReader, max_nodes: usize) -> Result<Vec<Node>> {
-    let code = Code::parse(br, TREE_CONTEXTS)?;
+fn parse_nodes(br: &mut BitReader, max_nodes: usize, memory: &Memory) -> Result<Buffer<Node>> {
+    let code = Code::parse(br, TREE_CONTEXTS, memory)?;
     let mut reader = code.reader(br, 0);
-    let mut nodes = Vec::new();
+    let mut nodes = memory.empty();
     let mut leaves = 0;
     let mut pending = 1usize;
     while pending > 0 {
@@ -119,7 +135,7 @@ fn parse_nodes(br: &mut BitReader, max_nodes: usize) -> Result<Vec<Node>> {
                 value,
                 greater: next,
                 other: next + 1,
-            });
+            })?;
             pending += 2;
             continue;
         }
@@ -141,7 +157,7 @@ fn parse_nodes(br: &mut BitReader, max_nodes: usize) -> Result<Vec<Node>> {
             predictor: predictor as u8,
             offset,
             multiplier: ((mul_bits + 1) << mul_log) as i32,
-        }));
+        }))?;
         leaves += 1;
     }
     br.check()?;
@@ -190,10 +206,13 @@ struct ChannelTree {
     /// Whether any node needs the weighted predictor.
     weighted: bool,
     properties: usize,
+    _charge: Charge,
 }
 
 impl ChannelTree {
-    fn new(tree: &Tree, channel: i32, stream: i32) -> Self {
+    fn new(tree: &Tree, channel: i32, stream: i32, memory: &Memory) -> Result<Self> {
+        // No node gets copied twice.
+        let charge = memory.list::<Node>(tree.nodes.len())?;
         let settle = |mut index: u32| loop {
             match tree.nodes[index as usize] {
                 Node::Split { property: property @ (0 | 1), value, greater, other } => {
@@ -203,7 +222,9 @@ impl ChannelTree {
                 node => break node,
             }
         };
-        let mut out = ChannelTree { nodes: vec![settle(0)], weighted: false, properties: 0 };
+        let mut nodes = Vec::with_capacity(tree.nodes.len());
+        nodes.push(settle(0));
+        let mut out = ChannelTree { nodes, weighted: false, properties: 0, _charge: charge };
         let mut i = 0;
         while i < out.nodes.len() {
             let mut node = out.nodes[i];
@@ -224,7 +245,7 @@ impl ChannelTree {
             out.nodes[i] = node;
             i += 1;
         }
-        out
+        Ok(out)
     }
 
     #[inline(always)]
@@ -314,6 +335,7 @@ pub(crate) fn decode(
         br.check()?;
         let mut transform = Transform::parse(br)?;
         transform.prepare(image)?;
+        image.charge.grow(transform.cost())?;
         transforms.push(transform);
     }
     br.check()?;
@@ -321,7 +343,7 @@ pub(crate) fn decode(
         .find(|&i| i >= image.meta && image.channels[i].w.max(image.channels[i].h) > max_size)
         .unwrap_or(image.channels.len());
     for channel in &mut image.channels {
-        channel.allocate();
+        channel.allocate(&image.memory)?;
     }
     let header = GroupHeader { weighted, transforms };
     let coded = &image.channels[..end];
@@ -333,7 +355,7 @@ pub(crate) fn decode(
         global_tree.ok_or(Error::Invalid("the global prediction tree is missing"))?
     } else {
         let samples: usize = coded.iter().map(|c| c.w * c.h).sum();
-        local_tree = Tree::parse(br, (samples + 1024).min(1 << 20))?;
+        local_tree = Tree::parse(br, (samples + 1024).min(1 << 20), &image.memory)?;
         &local_tree
     };
     let widest = coded.iter().filter(|c| !c.is_empty()).map(|c| c.w).max().unwrap_or(0);
@@ -341,7 +363,7 @@ pub(crate) fn decode(
     for i in 0..end {
         let (earlier, rest) = image.channels.split_at_mut(i);
         if !rest[0].is_empty() {
-            let channel_tree = ChannelTree::new(tree, i as i32, stream as i32);
+            let channel_tree = ChannelTree::new(tree, i as i32, stream as i32, &image.memory)?;
             decode_channel(
                 br,
                 &mut reader,
@@ -350,6 +372,7 @@ pub(crate) fn decode(
                 [i as i32, stream as i32],
                 earlier,
                 &mut rest[0],
+                &image.memory,
             )?;
             br.check()?;
         }
@@ -417,6 +440,7 @@ pub(crate) fn reference_properties(reference: &Channel, x: usize, y: usize) -> [
     [value.abs() as i32, value as i32, error.abs() as i32, error as i32]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_channel(
     br: &mut BitReader,
     reader: &mut Reader,
@@ -425,6 +449,7 @@ fn decode_channel(
     fixed_properties: [i32; 2],
     earlier: &[Channel],
     channel: &mut Channel,
+    memory: &Memory,
 ) -> Result<()> {
     let (w, h) = (channel.w, channel.h);
     if let [Node::Leaf(leaf)] = tree.nodes[..] {
@@ -470,7 +495,7 @@ fn decode_channel(
             return Ok(());
         }
         if let Some(table) = tree.lookup_table(PROPERTY_WEIGHTED, PREDICTOR_WEIGHTED) {
-            let mut state = Weighted::new(weighted, w);
+            let mut state = Weighted::with_memory(weighted, w, memory)?;
             for y in 0..h {
                 br.check()?;
                 if y > 0 {
@@ -496,7 +521,10 @@ fn decode_channel(
         earlier.iter().rev().filter(|c| c.same_layout(channel)).take(wanted).collect();
     let mut properties = vec![0i32; BASE_PROPERTIES + 4 * wanted];
     properties[..2].copy_from_slice(&fixed_properties);
-    let mut state = tree.weighted.then(|| Weighted::new(weighted, w));
+    let mut state = match tree.weighted {
+        true => Some(Weighted::with_memory(weighted, w, memory)?),
+        false => None,
+    };
     for y in 0..h {
         br.check()?;
         if y > 0 {

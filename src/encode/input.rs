@@ -103,20 +103,21 @@ impl Channel {
     /// Copies a part.
     pub(super) fn crop(&self, part: Region) -> Channel {
         let rows = (part.y..part.y + part.h).flat_map(|y| &self.row(y)[part.x..][..part.w]);
-        Channel { data: rows.copied().collect(), ..Channel::new(part.w, part.h, 0, 0) }
+        Channel {
+            data: rows.copied().collect::<Vec<_>>().into(),
+            ..Channel::new(part.w, part.h, 0, 0)
+        }
     }
 }
 
 impl Pixels<'_> {
     /// Extracts one channel of a part of the region as integers.
     pub(super) fn channel(&self, c: usize, part: Region) -> Channel {
-        let mut channel = Channel::new(part.w, part.h, 0, 0);
-        channel.data.reserve_exact(part.w * part.h);
+        let mut out = Vec::with_capacity(part.w * part.h);
         for y in 0..part.h {
             let first = (self.region.y + part.y + y) * self.width + self.region.x + part.x;
             let range = first * self.channels..(first + part.w) * self.channels;
             let step = self.channels;
-            let out = &mut channel.data;
             match self.samples {
                 Samples::U8(data) => {
                     out.extend(data[range][c..].iter().step_by(step).map(|&v| i32::from(v)));
@@ -129,7 +130,7 @@ impl Pixels<'_> {
                 }
             }
         }
-        channel
+        Channel { data: out.into(), ..Channel::new(part.w, part.h, 0, 0) }
     }
 }
 

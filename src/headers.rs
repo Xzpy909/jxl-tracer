@@ -2,8 +2,9 @@
 
 use crate::bits::{unpack_signed, BitReader, Dist};
 use crate::color::{ColorEncoding, OpsinInverse};
-use crate::entropy::{read_permutation, Code, PERMUTATION_CONTEXTS};
+use crate::entropy::{read_permutation, Code, PERMUTATION_CONTEXTS, PERMUTATION_COST};
 use crate::error::{invalid, Error, Result};
+use crate::memory::{Buffer, Charge, Memory};
 use crate::tables;
 
 use Dist::{Bits, Val};
@@ -291,10 +292,12 @@ pub(crate) struct ImageHeader {
     pub(crate) tone_mapping: ToneMapping,
     pub(crate) opsin: OpsinInverse,
     pub(crate) upsampling: UpsamplingWeights,
+    /// Accounts for the extra channels, both here and in [`Info`](crate::Info).
+    charge: Charge,
 }
 
 impl ImageHeader {
-    pub(crate) fn parse(br: &mut BitReader) -> Result<Self> {
+    pub(crate) fn parse(br: &mut BitReader, memory: &Memory) -> Result<Self> {
         if br.read(16) != 0x0AFF {
             return Err(Error::NotJxl);
         }
@@ -316,6 +319,7 @@ impl ImageHeader {
                 x4: tables::UPSAMPLING_WEIGHTS_4,
                 x8: tables::UPSAMPLING_WEIGHTS_8,
             },
+            charge: memory.charge(0)?,
         };
         if !br.bool() {
             header.parse_metadata(br)?;
@@ -366,7 +370,9 @@ impl ImageHeader {
         let count = br.u32([Val(0), Val(1), Bits(4, 2), Bits(12, 1)]);
         for _ in 0..count {
             br.check()?;
-            self.extra_channels.push(ExtraChannelInfo::parse(br)?);
+            let info = ExtraChannelInfo::parse(br)?;
+            self.charge.grow(2 * info.name.len() + 4 * size_of::<ExtraChannelInfo>())?;
+            self.extra_channels.push(info);
         }
         self.xyb_encoded = br.bool();
         (self.color, self.want_icc) = ColorEncoding::parse(br)?;
@@ -836,16 +842,21 @@ impl FrameDims {
 }
 
 /// Reads the table of contents: position and size of each section after the header.
-pub(crate) fn parse_toc(br: &mut BitReader, entries: usize) -> Result<Vec<(usize, usize)>> {
+pub(crate) fn parse_toc(
+    br: &mut BitReader,
+    entries: usize,
+    memory: &Memory,
+) -> Result<Buffer<(usize, usize)>> {
     if entries > 65536 {
         return invalid("too many sections");
     }
+    let _charge = memory.charge(entries * PERMUTATION_COST)?;
     let mut permutation = None;
     if br.bool() {
         if !br.has(entries * 12) {
             return Err(Error::Truncated);
         }
-        let code = Code::parse(br, PERMUTATION_CONTEXTS)?;
+        let code = Code::parse(br, PERMUTATION_CONTEXTS, memory)?;
         let mut reader = code.reader(br, 0);
         permutation = Some(read_permutation(br, &mut reader, 0, entries)?);
         reader.finish()?;
@@ -854,18 +865,18 @@ pub(crate) fn parse_toc(br: &mut BitReader, entries: usize) -> Result<Vec<(usize
     if !br.has(entries * 12) {
         return Err(Error::Truncated);
     }
-    let mut sections = Vec::with_capacity(entries);
+    let mut sections = memory.zeros(entries)?;
     let mut offset = 0usize;
-    for _ in 0..entries {
+    for section in &mut sections {
         let size =
             br.u32([Bits(10, 0), Bits(14, 1024), Bits(22, 17408), Bits(30, 4_211_712)]) as usize;
-        sections.push((offset, size));
+        *section = (offset, size);
         offset = offset.checked_add(size).ok_or(Error::Invalid("section sizes overflow"))?;
     }
     br.align()?;
     br.check()?;
-    Ok(match permutation {
-        Some(order) => order.into_iter().map(|i| sections[i as usize]).collect(),
-        None => sections,
-    })
+    match permutation {
+        Some(order) => memory.collect(order.into_iter().map(|i| sections[i as usize])),
+        None => Ok(sections),
+    }
 }

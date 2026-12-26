@@ -1,14 +1,32 @@
 //! The optional box container around a codestream.
 
 use crate::error::{invalid, Error, Result};
-use std::borrow::Cow;
+use crate::memory::{Buffer, Memory};
+use std::ops::Deref;
 
 pub(crate) const SIGNATURE: [u8; 12] =
     [0, 0, 0, 12, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A];
 
+/// The compressed image, which may have been in several pieces.
+pub(crate) enum Codestream<'a> {
+    Whole(&'a [u8]),
+    Joined(Buffer<u8>),
+}
+
+impl Deref for Codestream<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Codestream::Whole(data) => data,
+            Codestream::Joined(data) => data,
+        }
+    }
+}
+
 /// The parts of a file that matter to the decoder.
 pub(crate) struct Container<'a> {
-    pub(crate) codestream: Cow<'a, [u8]>,
+    pub(crate) codestream: Codestream<'a>,
     pub(crate) exif: Option<&'a [u8]>,
     pub(crate) xml: Option<&'a [u8]>,
 }
@@ -18,16 +36,16 @@ pub(crate) fn has_signature(data: &[u8]) -> bool {
     data.starts_with(&[0xFF, 0x0A]) || data.starts_with(&SIGNATURE)
 }
 
-pub(crate) fn parse(data: &[u8]) -> Result<Container<'_>> {
+pub(crate) fn parse<'a>(data: &'a [u8], memory: &Memory) -> Result<Container<'a>> {
     if data.starts_with(&[0xFF, 0x0A]) {
-        return Ok(Container { codestream: Cow::Borrowed(data), exif: None, xml: None });
+        return Ok(Container { codestream: Codestream::Whole(data), exif: None, xml: None });
     }
     if !data.starts_with(&SIGNATURE) {
         let partial = !data.is_empty() && (SIGNATURE.starts_with(data) || data == [0xFF]);
         return Err(if partial { Error::Truncated } else { Error::NotJxl });
     }
     let mut whole: Option<&[u8]> = None;
-    let mut parts: Vec<u8> = Vec::new();
+    let mut parts = memory.empty::<u8>();
     let mut next_part = 0u32;
     let mut finished = false;
     let mut exif = None;
@@ -52,7 +70,7 @@ pub(crate) fn parse(data: &[u8]) -> Result<Container<'_>> {
                 }
                 next_part += 1;
                 finished = index >> 31 != 0;
-                parts.extend_from_slice(part);
+                parts.extend_from_slice(part)?;
             }
             b"jxlc" | b"jxlp" => return invalid("more than one codestream"),
             // The Exif payload follows a four byte offset.
@@ -66,8 +84,8 @@ pub(crate) fn parse(data: &[u8]) -> Result<Container<'_>> {
         }
     }
     let codestream = match whole {
-        Some(content) => Cow::Borrowed(content),
-        None if next_part > 0 => Cow::Owned(parts),
+        Some(content) => Codestream::Whole(content),
+        None if next_part > 0 => Codestream::Joined(parts),
         None => return Err(Error::Truncated),
     };
     Ok(Container { codestream, exif, xml })

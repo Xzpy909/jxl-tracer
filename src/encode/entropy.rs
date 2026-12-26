@@ -1102,6 +1102,7 @@ mod tests {
     use super::*;
     use crate::bits::BitReader;
     use crate::entropy::Code;
+    use crate::memory::Memory;
 
     /// Encodes and decodes lists of tokens and returns the number of bytes.
     fn round_trip(
@@ -1116,7 +1117,7 @@ mod tests {
         coded.iter().for_each(|tokens| encoder.write(tokens, &mut out));
         let data = out.finish();
         let mut br = BitReader::new(&data);
-        let code = Code::parse(&mut br, contexts).unwrap();
+        let code = Code::parse(&mut br, contexts, &Memory::unlimited()).unwrap();
         for tokens in streams {
             let mut reader = code.reader(&mut br, width);
             for (i, token) in tokens.iter().enumerate() {

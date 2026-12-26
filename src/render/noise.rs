@@ -2,6 +2,8 @@
 
 use super::{tasks3, Plane};
 use crate::bits::BitReader;
+use crate::error::Result;
+use crate::memory::Memory;
 use crate::par;
 use crate::vardct::ColorCorrelation;
 
@@ -31,15 +33,19 @@ impl Noise {
         frame: (u32, u32),
         correlation: &ColorCorrelation,
         threads: usize,
-    ) {
+        memory: &Memory,
+    ) -> Result<()> {
         if self.0.iter().all(|&s| s.abs() < 1e-3) {
-            return;
+            return Ok(());
         }
         let (w, h) = (planes[0].w, planes[0].h);
-        let random = random_planes(w, h, tile, frame, threads);
-        let random = random.map(|plane| plane.padded(2));
+        let mut random = random_planes(w, h, tile, frame, threads, memory)?;
+        for plane in &mut random {
+            *plane = plane.padded(2, memory)?;
+        }
         let (x_from_y, b_from_y) = (correlation.x_from_y(0), correlation.b_from_y(0));
-        par::for_each(threads, tasks3(planes), |(y0, [out_x, out_y, out_b])| {
+        par::try_for_each(threads, tasks3(planes), |(y0, [out_x, out_y, out_b])| {
+            let _charge = memory.list::<f32>(3 * w)?;
             let mut noise = [(); 3].map(|()| vec![0.0f32; w]);
             let rows = out_x
                 .chunks_exact_mut(w)
@@ -68,12 +74,25 @@ impl Noise {
                     out_b[x] += b_from_y * both;
                 }
             }
-        });
+            Ok(())
+        })
     }
 }
 
-fn random_planes(w: usize, h: usize, tile: usize, frame: (u32, u32), threads: usize) -> [Plane; 3] {
+fn random_planes(
+    w: usize,
+    h: usize,
+    tile: usize,
+    frame: (u32, u32),
+    threads: usize,
+    memory: &Memory,
+) -> Result<[Plane; 3]> {
+    let zeros = || Plane::zeros(w, h, memory);
+    let mut planes = [zeros()?, zeros()?, zeros()?];
     let columns = w.div_ceil(tile);
+    // The tiles together are as large as the planes.
+    let _samples = memory.list::<[f32; 3]>(w * h)?;
+    let _tiles = memory.list::<[Vec<f32>; 3]>(3 * columns * h.div_ceil(tile))?;
     let tiles = par::map(threads, columns * h.div_ceil(tile), |i| {
         let (x0, y0) = (i % columns * tile, i / columns * tile);
         let (tile_w, tile_h) = (tile.min(w - x0), tile.min(h - y0));
@@ -88,7 +107,6 @@ fn random_planes(w: usize, h: usize, tile: usize, frame: (u32, u32), threads: us
             data
         })
     });
-    let mut planes = [(); 3].map(|()| Plane::new(w, h));
     for (i, tile_planes) in tiles.iter().enumerate() {
         let (x0, y0) = (i % columns * tile, i / columns * tile);
         let tile_w = tile.min(w - x0);
@@ -98,7 +116,7 @@ fn random_planes(w: usize, h: usize, tile: usize, frame: (u32, u32), threads: us
             }
         }
     }
-    planes
+    Ok(planes)
 }
 
 /// Eight interleaved xorshift128+ generators.

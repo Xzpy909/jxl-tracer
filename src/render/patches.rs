@@ -1,12 +1,13 @@
 //! Pieces of other frames that get copied into a frame, such as repeated letters.
 
-use super::blend::{blend_row, Blend, Buffers, Mode};
+use super::blend::{blend_row, row_cost, Blend, Buffers, Mode};
 use super::Plane;
 use crate::bits::{unpack_signed, BitReader};
 use crate::entropy::Code;
 use crate::error::{invalid, Error, Result};
 use crate::frame::Reference;
 use crate::headers::ExtraChannelInfo;
+use crate::memory::{Buffer, Memory};
 
 const CONTEXTS: usize = 10;
 
@@ -27,12 +28,12 @@ struct Patch {
     y: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Patches {
-    sources: Vec<Source>,
-    patches: Vec<Patch>,
+    sources: Buffer<Source>,
+    patches: Buffer<Patch>,
     /// For each patch, how to blend the colours and each extra channel.
-    blends: Vec<Blend>,
+    blends: Buffer<Blend>,
 }
 
 impl Patches {
@@ -42,8 +43,9 @@ impl Patches {
         (w, h): (usize, usize),
         extra_channels: usize,
         references: &[Option<Reference>; 4],
+        memory: &Memory,
     ) -> Result<Self> {
-        let code = Code::parse(br, CONTEXTS)?;
+        let code = Code::parse(br, CONTEXTS, memory)?;
         let mut reader = code.reader(br, 0);
         let pixels = w * h;
         let max_sources = 1024 + pixels / 4;
@@ -52,7 +54,8 @@ impl Patches {
         if count > max_sources {
             return invalid("too many patches");
         }
-        let mut out = Patches::default();
+        let mut out =
+            Patches { sources: memory.empty(), patches: memory.empty(), blends: memory.empty() };
         let mut area = 0u64;
         for _ in 0..count {
             br.check()?;
@@ -116,12 +119,12 @@ impl Patches {
                         return invalid("alpha channel of a patch");
                     }
                     let clamp = (uses_alpha || mode == Mode::Mul) && read(9) != 0;
-                    out.blends.push(Blend { mode, alpha, clamp });
+                    out.blends.push(Blend { mode, alpha, clamp })?;
                 }
                 let (x, y) = (x as usize, y as usize);
-                out.patches.push(Patch { source: out.sources.len(), x, y });
+                out.patches.push(Patch { source: out.sources.len(), x, y })?;
             }
-            out.sources.push(source);
+            out.sources.push(source)?;
         }
         br.check()?;
         reader.finish()?;
@@ -143,12 +146,15 @@ impl Patches {
         planes: &mut [Plane],
         channels: &[ExtraChannelInfo],
         references: &[Option<Reference>; 4],
-    ) {
+        memory: &Memory,
+    ) -> Result<()> {
         let mut buffers = Buffers::default();
         // Without a need for them, extra channels may have another size.
         let used = if self.uses_extra_channels(channels.len()) { planes.len() } else { 3 };
         let planes = &mut planes[..used];
         let (w, h) = (planes[0].w, planes[0].h);
+        let widest = self.sources.iter().map(|source| source.w).max().unwrap_or(0);
+        let _charge = memory.charge(row_cost(used, widest))?;
         for (patch, blends) in self.patches.iter().zip(self.blends.chunks(channels.len() + 1)) {
             let source = &self.sources[patch.source];
             let Some(reference) = &references[source.reference] else { continue };
@@ -169,6 +175,7 @@ impl Patches {
                 blend_row(&mut old, &new, blends[0], &blends[1..], channels, &mut buffers);
             }
         }
+        Ok(())
     }
 }
 
