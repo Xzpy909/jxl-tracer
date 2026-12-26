@@ -42,6 +42,12 @@ impl From<&BlendingInfo> for Blend {
 #[derive(Default)]
 pub(crate) struct Buffers(Vec<Vec<f32>>);
 
+/// Memory needed to blend rows of `w` samples of a number of planes.
+pub(crate) fn row_cost(planes: usize, w: usize) -> usize {
+    // Results, their buffers, and references to the old and new rows
+    planes.saturating_mul(w * size_of::<f32>() + 3 * size_of::<Vec<f32>>())
+}
+
 /// Combines a row of `new` samples with the ones in `old`. Both have three colour channels,
 /// followed by the extra channels.
 pub(crate) fn blend_row(

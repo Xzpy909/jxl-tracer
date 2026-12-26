@@ -177,7 +177,7 @@ impl Kernel {
 pub(super) fn blur(planes: &mut [Plane], kernel: &Kernel, threads: usize) {
     let Kernel { centre, others: [side, corner, far, knight, far_corner] } = *kernel;
     for plane in planes {
-        let input = plane.padded(2);
+        let input = plane.padded_uncounted(2);
         let w = plane.w;
         let tasks = plane.tasks().collect();
         par::for_each(threads, tasks, |(y0, rows): (usize, &mut [f32])| {

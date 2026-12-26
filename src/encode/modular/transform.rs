@@ -116,10 +116,9 @@ fn palette<const N: usize>(channels: [&Channel; N], limit: usize) -> Option<[Cha
     } else {
         list.sort_unstable();
     }
-    let mut table = Channel::new(list.len(), N, -1, -1);
-    for c in 0..N {
-        table.data.extend(list.iter().map(|(color, _)| color[c]));
-    }
+    let colors = (0..N).flat_map(|c| list.iter().map(move |(color, _)| color[c]));
+    let table =
+        Channel { data: colors.collect::<Vec<_>>().into(), ..Channel::new(list.len(), N, -1, -1) };
     let numbers: HashMap<[i32; N], i32> = list.iter().map(|l| l.0).zip(0..).collect();
     let first = channels[0];
     let mut indices = Channel::new(first.w, first.h, first.hshift, first.vshift);
@@ -136,7 +135,8 @@ fn palette<const N: usize>(channels: [&Channel; N], limit: usize) -> Option<[Cha
                 }
             }
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     Some([table, indices])
 }
 

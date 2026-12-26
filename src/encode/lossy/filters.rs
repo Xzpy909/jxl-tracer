@@ -6,7 +6,9 @@ use super::blocks::Tables;
 use super::{Blocks, Coefficients, Quantiser};
 use crate::color::OpsinInverse;
 use crate::encode::headers::FrameHeader;
+use crate::error::Result;
 use crate::headers::LoopFilter;
+use crate::memory::Memory;
 use crate::par;
 use crate::render::filter::{edge_preserving, gaborish, SigmaMap};
 use crate::render::Plane;
@@ -28,29 +30,31 @@ pub(super) fn choose_sharpness(
     tables: &Tables,
     (distance, header): (f32, &FrameHeader),
     threads: usize,
-) {
+) -> Result<()> {
+    let memory = Memory::unlimited();
     let mut decoded = reconstruct(blocks, coefficients, quantiser, tables, threads);
     let filter = LoopFilter { epf_iterations: header.epf_iterations, ..LoopFilter::DEFAULT };
     if let (true, Some(weights)) = (header.gaborish, &filter.gaborish) {
-        gaborish(&mut decoded, weights, threads);
+        gaborish(&mut decoded, weights, threads, &memory)?;
     }
     let candidates: &[u8] = if distance > 4.5 { &[0, 4] } else { &[0, 2, 7] };
     let errors: Vec<Vec<f32>> = candidates
         .iter()
         .map(|&sharpness| {
             if sharpness == 0 {
-                return block_errors(reference, &decoded, threads);
+                return Ok(block_errors(reference, &decoded, threads));
             }
             let sigma = |&quant: &u16| {
                 inverse_sigma(&filter, 1.0 / (quantiser.scale() * f32::from(quant)), sharpness)
             };
-            let sigma =
-                SigmaMap { values: blocks.quant.iter().map(sigma).collect(), width: blocks.w };
-            let mut filtered = decoded.clone();
-            edge_preserving(&mut filtered, &filter, &sigma, threads);
-            block_errors(reference, &filtered, threads)
+            let values = memory.collect(blocks.quant.iter().map(sigma))?;
+            let sigma = SigmaMap { values, width: blocks.w };
+            let [x, y, b] = &decoded;
+            let mut filtered = [x.copy(&memory)?, y.copy(&memory)?, b.copy(&memory)?];
+            edge_preserving(&mut filtered, &filter, &sigma, threads, &memory)?;
+            Ok(block_errors(reference, &filtered, threads))
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     // Indices into `candidates`
     let mut chosen = vec![0u8; blocks.w * blocks.h];
@@ -107,6 +111,7 @@ pub(super) fn choose_sharpness(
         chosen[i] = best.0 as u8;
         blocks.sharpness[i] = candidates[best.0];
     }
+    Ok(())
 }
 
 /// How visible the errors of each block are.
@@ -148,7 +153,7 @@ fn reconstruct(
     for (plane, step) in lf.iter_mut().zip(steps) {
         plane.iter_mut().for_each(|v| *v = (*v / step).round() * step);
     }
-    smooth(lf.each_mut(), blocks.w, steps);
+    smooth(lf.each_mut().map(|plane| &mut plane[..]), blocks.w, steps);
 
     let [x_bias, y_bias, b_bias, numerator] = OpsinInverse::DEFAULT.quant_biases;
     let biases = [x_bias, y_bias, b_bias];

@@ -222,20 +222,26 @@ mod tests {
 
     #[test]
     fn profiles_survive() {
+        let memory = crate::memory::Memory::unlimited();
         let profile = profile();
         let mut out = BitWriter::default();
         write(&profile, &mut out);
         let data = out.finish();
         assert!(data.len() < 300, "{}", data.len());
-        assert!(icc::read(&mut crate::bits::BitReader::new(&data)).unwrap() == profile);
+        assert!(
+            icc::read(&mut crate::bits::BitReader::new(&data), &memory).unwrap()[..] == profile
+        );
         // Neither the content nor the size has to make sense.
         for length in 0..profile.len() {
-            assert!(icc::unpredict(&predict(&profile[..length])).unwrap() == profile[..length]);
+            assert!(
+                icc::unpredict(&predict(&profile[..length]), &memory).unwrap()[..]
+                    == profile[..length]
+            );
         }
         for i in HEADER_SIZE..HEADER_SIZE + 100 {
             let mut damaged = profile.clone();
             damaged[i] ^= 0x91;
-            assert!(icc::unpredict(&predict(&damaged)).unwrap() == damaged);
+            assert!(icc::unpredict(&predict(&damaged), &memory).unwrap()[..] == damaged);
         }
     }
 }

@@ -241,8 +241,11 @@ impl Patches {
         let (width, height) = arrange(&mut shapes);
 
         // Channels are Y, X, and the difference of B from Y.
-        let mut channels = vec![Channel::new(width, height, 0, 0); 3 + usize::from(alpha)];
-        channels.iter_mut().for_each(|channel| channel.data = vec![0; width * height]);
+        let empty = |_| Channel {
+            data: vec![0; width * height].into(),
+            ..Channel::new(width, height, 0, 0)
+        };
+        let mut channels: Vec<Channel> = (0..3 + usize::from(alpha)).map(empty).collect();
         for shape in &shapes {
             for (i, sample) in shape.samples.iter().enumerate() {
                 let at = (shape.y + i / shape.w) * width + shape.x + i % shape.w;

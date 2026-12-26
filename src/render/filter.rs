@@ -1,14 +1,16 @@
 //! Filters that hide the block structure, and upsampling of subsampled chroma.
 
 use super::{tasks3, Plane};
+use crate::error::Result;
 use crate::headers::LoopFilter;
+use crate::memory::{Buffer, Memory};
 use crate::par;
 
 /// Doubles the width of a plane; the result has `w` columns.
-pub(crate) fn upsample_horizontal(plane: &Plane, w: usize) -> Plane {
-    let mut out = Plane::new(w, plane.h);
+pub(crate) fn upsample_horizontal(plane: &Plane, w: usize, memory: &Memory) -> Result<Plane> {
+    let mut out = Plane::zeros(w, plane.h, memory)?;
     if w == 0 {
-        return out;
+        return Ok(out);
     }
     for (y, row) in out.data.chunks_exact_mut(w).enumerate() {
         let input = plane.row(y);
@@ -20,12 +22,12 @@ pub(crate) fn upsample_horizontal(plane: &Plane, w: usize) -> Plane {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Doubles the height of a plane; the result has `h` rows.
-pub(crate) fn upsample_vertical(plane: &Plane, h: usize) -> Plane {
-    let mut out = Plane::new(plane.w, h);
+pub(crate) fn upsample_vertical(plane: &Plane, h: usize, memory: &Memory) -> Result<Plane> {
+    let mut out = Plane::zeros(plane.w, h, memory)?;
     for y in 0..h {
         let near = plane.row(y / 2);
         let other =
@@ -35,15 +37,20 @@ pub(crate) fn upsample_vertical(plane: &Plane, h: usize) -> Plane {
             *out = near * 0.75 + far * 0.25;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Applies a slight blur, which undoes the sharpening of the encoder.
-pub(crate) fn gaborish(planes: &mut [Plane; 3], weights: &[[f32; 2]; 3], threads: usize) {
+pub(crate) fn gaborish(
+    planes: &mut [Plane; 3],
+    weights: &[[f32; 2]; 3],
+    threads: usize,
+    memory: &Memory,
+) -> Result<()> {
     for (plane, [side, corner]) in planes.iter_mut().zip(weights) {
         let norm = 1.0 / (1.0 + 4.0 * (side + corner));
         let (centre, side, corner) = (norm, side * norm, corner * norm);
-        let input = plane.padded(1);
+        let input = plane.padded(1, memory)?;
         let w = plane.w;
         let tasks = plane.tasks().collect();
         par::for_each(threads, tasks, |(y0, rows): (usize, &mut [f32])| {
@@ -60,11 +67,12 @@ pub(crate) fn gaborish(planes: &mut [Plane; 3], weights: &[[f32; 2]; 3], threads
             }
         });
     }
+    Ok(())
 }
 
 /// Reciprocal filter strength for each block of 8x8 samples; always negative.
 pub(crate) struct SigmaMap {
-    pub(crate) values: Vec<f32>,
+    pub(crate) values: Buffer<f32>,
     pub(crate) width: usize,
 }
 
@@ -74,7 +82,8 @@ pub(crate) fn edge_preserving(
     filter: &LoopFilter,
     sigma: &SigmaMap,
     threads: usize,
-) {
+    memory: &Memory,
+) -> Result<()> {
     const FAR: [(isize, isize); 12] = [
         (0, -2),
         (-1, -1),
@@ -91,42 +100,47 @@ pub(crate) fn edge_preserving(
     ];
     const NEAR: [(isize, isize); 4] = [(0, -1), (-1, 0), (1, 0), (0, 1)];
     let mut pass = |offsets, plus, scale| {
-        epf_pass(planes, filter, sigma, threads, offsets, plus, scale);
+        epf_pass(planes, filter, sigma, threads, memory, offsets, plus, scale)
     };
     if filter.epf_iterations >= 3 {
-        pass(&FAR[..], true, filter.epf_pass0_sigma_scale);
+        pass(&FAR[..], true, filter.epf_pass0_sigma_scale)?;
     }
     if filter.epf_iterations >= 1 {
-        pass(&NEAR[..], true, 1.0);
+        pass(&NEAR[..], true, 1.0)?;
     }
     if filter.epf_iterations >= 2 {
-        pass(&NEAR[..], false, filter.epf_pass2_sigma_scale);
+        pass(&NEAR[..], false, filter.epf_pass2_sigma_scale)?;
     }
+    Ok(())
 }
 
 /// Averages each sample with those at `offsets`, weighted by how similar they are. With `plus`,
 /// their direct neighbours are compared as well.
+#[allow(clippy::too_many_arguments)]
 fn epf_pass(
     planes: &mut [Plane; 3],
     filter: &LoopFilter,
     sigma: &SigmaMap,
     threads: usize,
+    memory: &Memory,
     offsets: &[(isize, isize)],
     plus: bool,
     scale: f32,
-) {
+) -> Result<()> {
     // Below this, the filter would not change anything.
     const MIN_SIGMA: f32 = -3.905_243;
     let w = planes[0].w;
     if w == 0 {
-        return;
+        return Ok(());
     }
     let border = 3;
-    let inputs = [0, 1, 2].map(|c| planes[c].padded(border));
+    let [a, b, c] = &*planes;
+    let inputs = [a.padded(border, memory)?, b.padded(border, memory)?, c.padded(border, memory)?];
     let stride = inputs[0].w;
     let scale = scale * 1.65;
     let border_scale = scale * filter.epf_border_sad_mul;
-    par::for_each(threads, tasks3(planes), |(y0, [out_x, out_y, out_b])| {
+    par::try_for_each(threads, tasks3(planes), |(y0, [out_x, out_y, out_b])| {
+        let _charge = memory.list::<f32>((3 * offsets.len() + 3) * (w + 2))?;
         // For each offset, differences for three rows, with one extra column on both sides.
         let mut differences = vec![vec![0.0f32; 3 * (w + 2)]; offsets.len()];
         let fill = |differences: &mut Vec<Vec<f32>>, y: isize| {
@@ -201,5 +215,6 @@ fn epf_pass(
                 }
             }
         }
-    });
+        Ok(())
+    })
 }

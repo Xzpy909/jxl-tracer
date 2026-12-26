@@ -16,7 +16,9 @@ mod write;
 use super::headers::{Frame, FrameHeader, Region};
 use super::input::{Pixels, Samples};
 use super::Effort;
+use crate::error::Result;
 use crate::headers::FLAG_PATCHES;
+use crate::memory::Memory;
 use crate::modular::Channel;
 use crate::par;
 use crate::render::Plane;
@@ -150,7 +152,7 @@ pub(super) fn sections(
     pixels: &Pixels,
     settings: &Settings,
     header: &mut FrameHeader,
-) -> (Option<Frame>, Vec<Vec<u8>>) {
+) -> Result<(Option<Frame>, Vec<Vec<u8>>)> {
     let &Settings { distance, effort, threads, .. } = settings;
     let mut planes = settings.color.convert(pixels, settings.largest, threads);
     let Region { w, h, .. } = pixels.region;
@@ -187,7 +189,13 @@ pub(super) fn sections(
     let quant_distance = if header.gaborish { distance } else { distance * 0.62 };
     let activity = activity::analyse(&planes, quant_distance, 0.765 / quant_distance, threads);
     let choose_sharpness = header.epf_iterations > 0 && effort != Effort::Fast;
-    let original = choose_sharpness.then(|| planes.clone());
+    let original = if choose_sharpness {
+        let memory = Memory::unlimited();
+        let [x, y, b] = &planes;
+        Some([x.copy(&memory)?, y.copy(&memory)?, b.copy(&memory)?])
+    } else {
+        None
+    };
     if header.gaborish {
         activity::sharpen(&mut planes, threads);
     }
@@ -216,7 +224,7 @@ pub(super) fn sections(
             &tables,
             (distance, header),
             threads,
-        );
+        )?;
     }
     drop((planes, original, activity));
     let parts = write::Parts {
@@ -227,7 +235,7 @@ pub(super) fn sections(
         alpha: alpha.as_ref(),
     };
     let sections = write::sections(&parts, effort, distance, threads);
-    (patches.map(|patches| patches.frame), sections)
+    Ok((patches.map(|patches| patches.frame), sections))
 }
 
 /// The alpha channel. Numbers with a fraction get turned into integers with 16 bits.

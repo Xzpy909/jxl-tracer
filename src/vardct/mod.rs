@@ -5,9 +5,12 @@ pub(crate) mod quant;
 pub(crate) mod strategy;
 
 use crate::bits::{ceil_log2, unpack_signed, BitReader, Dist};
-use crate::entropy::{parse_context_map, read_permutation, Code, Reader, PERMUTATION_CONTEXTS};
+use crate::entropy::{
+    parse_context_map, read_permutation, Code, Reader, PERMUTATION_CONTEXTS, PERMUTATION_COST,
+};
 use crate::error::{invalid, Error, Result};
 use crate::headers::{FrameDims, FrameHeader, LoopFilter};
+use crate::memory::{Buffer, Charge, Memory};
 use crate::modular::{self, Channel, Image, Tree};
 use crate::tables::{COEFF_FREQ_CONTEXT, COEFF_NUM_NONZERO_CONTEXT, DEFAULT_BLOCK_CTX_MAP};
 use dct::{Scratch, Target, MAX_BLOCK};
@@ -31,17 +34,17 @@ const UNSET: u8 = 0xFF;
 struct BlockContexts {
     lf_thresholds: [Vec<i32>; 3],
     quant_thresholds: Vec<u32>,
-    map: Vec<u8>,
+    map: Buffer<u8>,
     count: usize,
 }
 
 impl BlockContexts {
-    fn parse(br: &mut BitReader) -> Result<Self> {
+    fn parse(br: &mut BitReader, memory: &Memory) -> Result<Self> {
         if br.bool() {
             return Ok(BlockContexts {
                 lf_thresholds: Default::default(),
                 quant_thresholds: Vec::new(),
-                map: DEFAULT_BLOCK_CTX_MAP.to_vec(),
+                map: DEFAULT_BLOCK_CTX_MAP.to_vec().into(),
                 count: 15,
             });
         }
@@ -58,7 +61,7 @@ impl BlockContexts {
         if combinations > 64 {
             return invalid("too many block contexts");
         }
-        let (map, count) = parse_context_map(br, 3 * ORDERS * combinations)?;
+        let (map, count) = parse_context_map(br, 3 * ORDERS * combinations, memory)?;
         if count > 16 {
             return invalid("too many block contexts");
         }
@@ -130,11 +133,11 @@ pub(crate) struct Global {
 }
 
 impl Global {
-    pub(crate) fn parse(br: &mut BitReader, lf_factors: [f32; 3]) -> Result<Self> {
+    pub(crate) fn parse(br: &mut BitReader, lf_factors: [f32; 3], memory: &Memory) -> Result<Self> {
         let scale = br.u32([Bits(11, 1), Bits(11, 2049), Bits(12, 4097), Bits(16, 8193)]);
         let quant_lf = br.u32([Val(16), Bits(5, 1), Bits(8, 1), Bits(16, 1)]);
         let inv_scale = 65536.0 / scale as f32;
-        let contexts = BlockContexts::parse(br)?;
+        let contexts = BlockContexts::parse(br, memory)?;
         let correlation = ColorCorrelation::parse(br)?;
         br.check()?;
         Ok(Global {
@@ -164,10 +167,13 @@ pub(crate) struct LfGroup {
     sharpness: Vec<u8>,
     x_from_y: Vec<i8>,
     b_from_y: Vec<i8>,
+    /// Accounts for everything but `lf`.
+    _charge: Charge,
 }
 
 impl LfGroup {
     /// Reads the low frequencies.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn parse_lf(
         br: &mut BitReader,
         index: usize,
@@ -176,12 +182,16 @@ impl LfGroup {
         global: &Global,
         tree: Option<&Tree>,
         has_lf: bool,
+        memory: &Memory,
     ) -> Result<Self> {
         let side = dims.group_dim;
         let x0 = index % dims.lf_groups.width * side;
         let y0 = index / dims.lf_groups.width * side;
         let w = side.min(dims.blocks.width - x0);
         let h = side.min(dims.blocks.height - y0);
+        // The vectors below, and those that `parse_metadata` adds
+        let tiles = w.div_ceil(8) * h.div_ceil(8);
+        let charge = memory.charge(w * h * (3 + size_of::<u16>()) + 2 * tiles)?;
         let mut group = LfGroup {
             x0,
             y0,
@@ -195,6 +205,7 @@ impl LfGroup {
             sharpness: vec![0; w * h],
             x_from_y: Vec::new(),
             b_from_y: Vec::new(),
+            _charge: charge,
         };
         if !has_lf {
             return Ok(group);
@@ -202,7 +213,7 @@ impl LfGroup {
         group.lf_scale = 1.0 / (1 << br.read(2)) as f32;
         let shift = header.chroma_shift;
         let channels = [1, 0, 2].map(|c| Channel::new(w >> shift[c].0, h >> shift[c].1, 0, 0));
-        let mut image = Image { channels: channels.into(), meta: 0, bit_depth: 8 };
+        let mut image = Image::new(channels.into(), 8, memory)?;
         modular::decode(br, &mut image, 1 + index, usize::MAX, tree)?
             .undo_transforms(&mut image, 1)?;
         let Ok([y, x, b]) = <[Channel; 3]>::try_from(image.channels) else {
@@ -232,13 +243,14 @@ impl LfGroup {
         stream: usize,
         header: &FrameHeader,
         tree: Option<&Tree>,
+        memory: &Memory,
     ) -> Result<()> {
         let (w, h) = (self.w, self.h);
         let count = br.read(ceil_log2(w * h)) as usize + 1;
         let tiles = || Channel::new(w.div_ceil(8), h.div_ceil(8), 3, 3);
         let channels =
             vec![tiles(), tiles(), Channel::new(count, 2, 0, 0), Channel::new(w, h, 0, 0)];
-        let mut image = Image { channels, meta: 0, bit_depth: 8 };
+        let mut image = Image::new(channels, 8, memory)?;
         modular::decode(br, &mut image, stream, usize::MAX, tree)?
             .undo_transforms(&mut image, 1)?;
         let [x_from_y, b_from_y, blocks, sharpness] = &image.channels[..] else {
@@ -349,24 +361,32 @@ pub(crate) fn inverse_sigma(filter: &LoopFilter, step: f32, sharpness: u8) -> f3
 /// One sample per block and channel.
 #[derive(Default)]
 pub(crate) struct LfImage {
-    pub(crate) planes: [Vec<f32>; 3],
+    pub(crate) planes: [Buffer<f32>; 3],
     pub(crate) widths: [usize; 3],
 }
 
 impl LfImage {
-    pub(crate) fn new(header: &FrameHeader, dims: &FrameDims) -> Self {
+    pub(crate) fn new(header: &FrameHeader, dims: &FrameDims, memory: &Memory) -> Result<Self> {
         let size = |c: usize| {
             let (x, y) = header.chroma_shift[c];
             (dims.blocks.width >> x, dims.blocks.height >> y)
         };
-        LfImage {
-            planes: [0, 1, 2].map(|c| vec![0.0; size(c).0 * size(c).1]),
+        let plane = |c| memory.zeros(size(c).0 * size(c).1);
+        Ok(LfImage {
+            planes: [plane(0)?, plane(1)?, plane(2)?],
             widths: [0, 1, 2].map(|c| size(c).0),
-        }
+        })
     }
 
     /// Smooths the image where the difference could be due to quantisation.
-    pub(crate) fn smooth(&mut self, global: &Global, subsampled: bool) {
+    pub(crate) fn smooth(
+        &mut self,
+        global: &Global,
+        subsampled: bool,
+        memory: &Memory,
+    ) -> Result<()> {
+        // Two rows of each channel, and one more
+        let _charge = memory.list::<[f32; 7]>(self.widths.into_iter().max().unwrap_or(0))?;
         if subsampled {
             for c in 0..3 {
                 let width = self.widths[c];
@@ -374,13 +394,14 @@ impl LfImage {
             }
         } else {
             let width = self.widths[0];
-            smooth(self.planes.each_mut(), width, global.lf_steps);
+            smooth(self.planes.each_mut().map(|plane| &mut plane[..]), width, global.lf_steps);
         }
+        Ok(())
     }
 }
 
 /// Smooths low frequencies where the difference could be due to quantisation.
-pub(crate) fn smooth<const N: usize>(planes: [&mut Vec<f32>; N], width: usize, steps: [f32; N]) {
+pub(crate) fn smooth<const N: usize>(planes: [&mut [f32]; N], width: usize, steps: [f32; N]) {
     const SIDE: f32 = 0.203_451_4;
     const CORNER: f32 = 0.033_482_92;
     const CENTRE: f32 = 1.0 - 4.0 * (SIDE + CORNER);
@@ -423,6 +444,8 @@ type Orders = [[Option<Cow<'static, [u16]>>; 3]; ORDERS];
 struct Pass {
     orders: Orders,
     code: Code,
+    /// Accounts for the orders.
+    _charge: Charge,
 }
 
 /// Parameters for the coefficients of a whole frame.
@@ -441,22 +464,26 @@ impl HfGlobal {
         global: &Global,
         tree: Option<&Tree>,
         used_strategies: u32,
+        memory: &Memory,
     ) -> Result<Self> {
         let used = |test: &dyn Fn(Strategy) -> bool| {
             (0..27).filter(|&i| used_strategies >> i & 1 != 0).filter_map(Strategy::new).any(test)
         };
         let first_stream = 1 + 3 * dims.num_lf_groups();
-        let tables = QuantTables::parse(br, first_stream, tree, |table| {
-            used(&|s| s.quant_table() == table)
-        })?;
+        let is_used = |table| used(&|s| s.quant_table() == table);
+        let tables = QuantTables::parse(br, first_stream, tree, is_used, memory)?;
         let presets = 1 + br.read(ceil_log2(dims.num_groups())) as usize;
         let mut passes = Vec::new();
         for _ in 0..header.passes.count {
             let changed = br.u32([Val(0x5F), Val(0x13), Val(0), Bits(13, 0)]);
-            let code =
-                if changed != 0 { Some(Code::parse(br, PERMUTATION_CONTEXTS)?) } else { None };
+            let code = if changed != 0 {
+                Some(Code::parse(br, PERMUTATION_CONTEXTS, memory)?)
+            } else {
+                None
+            };
             let mut reader = code.as_ref().map(|code| code.reader(br, 0));
             let mut orders = Orders::default();
+            let mut charge = memory.charge(0)?;
             for (order, slots) in orders.iter_mut().enumerate() {
                 let is_used = used(&|s| s.order() == order);
                 let is_changed = changed >> order & 1 != 0;
@@ -467,6 +494,8 @@ impl HfGlobal {
                 for slot in slots {
                     *slot = Some(match &mut reader {
                         Some(reader) if is_changed => {
+                            charge.grow(size_of_val(natural))?;
+                            let _lists = memory.charge(natural.len() * PERMUTATION_COST)?;
                             let permutation =
                                 read_permutation(br, reader, natural.len() / 64, natural.len())?;
                             permutation.iter().map(|&i| natural[i as usize]).collect()
@@ -482,7 +511,8 @@ impl HfGlobal {
             if !br.has(1) {
                 return Err(Error::Truncated);
             }
-            passes.push(Pass { orders, code: Code::parse(br, contexts)? });
+            let code = Code::parse(br, contexts, memory)?;
+            passes.push(Pass { orders, code, _charge: charge });
         }
         br.check()?;
         Ok(HfGlobal { tables, presets, passes })
@@ -496,6 +526,7 @@ pub(crate) struct GroupDecoder<'a> {
     pub(crate) hf: &'a HfGlobal,
     pub(crate) lf: &'a LfImage,
     pub(crate) quant_biases: [f32; 4],
+    pub(crate) memory: &'a Memory,
 }
 
 /// State of one pass while decoding a group.
@@ -539,6 +570,8 @@ impl GroupDecoder<'_> {
         let qm_scale = |scale: u32| 0.8f32.powi(scale as i32 - 2);
         let channel_scale =
             [qm_scale(self.header.x_qm_scale), 1.0, qm_scale(self.header.b_qm_scale)];
+        // `scratch`, `quantised` and `coefficients`
+        let _charge = self.memory.list::<[f32; 5]>(MAX_BLOCK)?;
         let mut scratch = Scratch::new();
         let mut quantised = vec![0i32; MAX_BLOCK];
         let mut coefficients: [Vec<f32>; 3] = Default::default();

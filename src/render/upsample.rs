@@ -1,7 +1,9 @@
 //! Upsampling with a filter that adapts to the content.
 
 use super::Plane;
+use crate::error::Result;
 use crate::headers::UpsamplingWeights;
+use crate::memory::Memory;
 use crate::par;
 
 /// Makes a plane `factor` times as large and crops it to the given size.
@@ -11,18 +13,20 @@ pub(crate) fn upsample(
     weights: &UpsamplingWeights,
     (w, h): (usize, usize),
     threads: usize,
-) -> Plane {
+    memory: &Memory,
+) -> Result<Plane> {
     let weights: &[f32] = match factor {
         2 => &weights.x2,
         4 => &weights.x4,
         _ => &weights.x8,
     };
     let kernels = kernels(weights, factor);
-    let mut out = Plane::new(w, h);
+    let mut out = Plane::zeros(w, h, memory)?;
     if w == 0 {
-        return out;
+        return Ok(out);
     }
-    let input = plane.padded(2);
+    let input = plane.padded(2, memory)?;
+    let _tasks = memory.list::<(usize, &mut [f32])>(h.div_ceil(factor))?;
     let tasks = out.data.chunks_mut(w * factor).enumerate().collect();
     par::for_each(threads, tasks, |(y, rows): (usize, &mut [f32])| {
         let inputs: [&[f32]; 5] = std::array::from_fn(|i| input.row(y + i));
@@ -42,7 +46,7 @@ pub(crate) fn upsample(
             }
         }
     });
-    out
+    Ok(out)
 }
 
 /// Expands the symmetric weights into one kernel per output position.

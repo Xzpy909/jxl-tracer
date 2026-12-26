@@ -3,6 +3,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+/// How many rows with `w` samples should be handed to a thread at once. Small images get larger
+/// parts, so that the list of parts never takes up a noticeable amount of memory.
+pub(crate) fn rows_per_task(w: usize) -> usize {
+    (1usize << 14).div_ceil(w.max(1)).max(32)
+}
+
 /// Calls `f` for `0..count` and returns the results in order.
 pub(crate) fn map<T: Send>(threads: usize, count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = threads.min(count);

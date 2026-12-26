@@ -7,20 +7,30 @@ pub(crate) mod patches;
 pub(crate) mod splines;
 pub(crate) mod upsample;
 
-/// Rows that are handed to a thread at once.
-const ROWS_PER_TASK: usize = 32;
+use crate::error::Result;
+use crate::memory::{Buffer, Memory};
+use crate::par;
 
 /// A channel of floating point samples.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Plane {
     pub(crate) w: usize,
     pub(crate) h: usize,
-    pub(crate) data: Vec<f32>,
+    pub(crate) data: Buffer<f32>,
 }
 
 impl Plane {
+    /// A plane whose memory is not counted, for the encoder.
     pub(crate) fn new(w: usize, h: usize) -> Self {
-        Plane { w, h, data: vec![0.0; w * h] }
+        Plane { w, h, data: vec![0.0; w * h].into() }
+    }
+
+    pub(crate) fn zeros(w: usize, h: usize, memory: &Memory) -> Result<Self> {
+        Ok(Plane { w, h, data: memory.zeros(w.saturating_mul(h))? })
+    }
+
+    pub(crate) fn copy(&self, memory: &Memory) -> Result<Self> {
+        Ok(Plane { w: self.w, h: self.h, data: self.data.copy(memory)? })
     }
 
     pub(crate) fn row(&self, y: usize) -> &[f32] {
@@ -44,31 +54,35 @@ impl Plane {
     }
 
     /// Copies the plane and adds a border that mirrors its content.
-    pub(crate) fn padded(&self, border: usize) -> Plane {
-        let mut out = Plane {
-            w: self.w + 2 * border,
-            h: self.h + 2 * border,
-            data: Vec::with_capacity((self.w + 2 * border) * (self.h + 2 * border)),
-        };
-        let (left, right): (Vec<usize>, Vec<usize>) = (0..border)
-            .map(|i| {
-                let (i, border) = (i as isize, border as isize);
-                (mirror(i - border, self.w), mirror(self.w as isize + i, self.w))
-            })
-            .unzip();
+    pub(crate) fn padded(&self, border: usize, memory: &Memory) -> Result<Plane> {
+        let (w, h) = (self.w + 2 * border, self.h + 2 * border);
+        Ok(self.pad(border, Plane::zeros(w, h, memory)?))
+    }
+
+    /// Like [`padded`](Self::padded), for the encoder.
+    pub(crate) fn padded_uncounted(&self, border: usize) -> Plane {
+        self.pad(border, Plane::new(self.w + 2 * border, self.h + 2 * border))
+    }
+
+    fn pad(&self, border: usize, mut out: Plane) -> Plane {
         for y in 0..out.h {
             let row = self.row(mirror(y as isize - border as isize, self.h));
-            out.data.extend(left.iter().map(|&x| row[x]));
-            out.data.extend_from_slice(row);
-            out.data.extend(right.iter().map(|&x| row[x]));
+            let (left, rest) = out.row_mut(y).split_at_mut(border);
+            let (centre, right) = rest.split_at_mut(self.w);
+            centre.copy_from_slice(row);
+            for (i, (left, right)) in left.iter_mut().zip(right).enumerate() {
+                *left = row[mirror(i as isize - border as isize, self.w)];
+                *right = row[mirror((self.w + i) as isize, self.w)];
+            }
         }
         out
     }
 
     /// Splits the plane into tasks of several rows, along with the index of their first row.
     pub(crate) fn tasks(&mut self) -> impl Iterator<Item = (usize, &mut [f32])> {
-        let chunk = (self.w * ROWS_PER_TASK).max(1);
-        self.data.chunks_mut(chunk).enumerate().map(|(i, rows)| (i * ROWS_PER_TASK, rows))
+        let rows_per_task = par::rows_per_task(self.w);
+        let chunk = (self.w * rows_per_task).max(1);
+        self.data.chunks_mut(chunk).enumerate().map(move |(i, rows)| (i * rows_per_task, rows))
     }
 }
 

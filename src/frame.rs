@@ -7,9 +7,10 @@ use crate::headers::{
     parse_toc, BitDepth, ColorTransform, FrameDims, FrameHeader, FrameKind, ImageHeader, Size,
     FLAG_NOISE, FLAG_PATCHES, FLAG_SKIP_LF_SMOOTHING, FLAG_SPLINES, FLAG_USE_LF_FRAME,
 };
+use crate::memory::{Buffer, Charge, Memory};
 use crate::modular::{self, Channel, Tree};
 use crate::par;
-use crate::render::blend::{blend_row, Blend, Buffers};
+use crate::render::blend::{blend_row, row_cost, Blend, Buffers};
 use crate::render::filter::{self, SigmaMap};
 use crate::render::noise::Noise;
 use crate::render::patches::Patches;
@@ -36,6 +37,7 @@ pub(crate) struct Context<'a> {
     pub(crate) threads: usize,
     /// Largest number of samples in a frame.
     pub(crate) max_samples: usize,
+    pub(crate) memory: &'a Memory,
 }
 
 /// What frames leave behind for later ones.
@@ -51,7 +53,7 @@ pub(crate) struct State {
 pub(crate) struct Located {
     pub(crate) header: FrameHeader,
     dims: FrameDims,
-    sections: Vec<(usize, usize)>,
+    sections: Buffer<(usize, usize)>,
     /// Where the next frame starts.
     pub(crate) end: usize,
 }
@@ -59,6 +61,10 @@ pub(crate) struct Located {
 impl Context<'_> {
     /// Reads the header of the frame that starts at byte `start`.
     pub(crate) fn locate(&self, start: usize, preview: Option<Size>) -> Result<Located> {
+        self.memory.explain(self.read_header(start, preview))
+    }
+
+    fn read_header(&self, start: usize, preview: Option<Size>) -> Result<Located> {
         let data = self.data.get(start..).unwrap_or(&[]);
         let mut br = BitReader::new(data);
         let size = preview.unwrap_or(self.header.size);
@@ -75,7 +81,7 @@ impl Context<'_> {
         let (groups, lf_groups) = (dims.num_groups(), dims.num_lf_groups());
         let passes = header.passes.count;
         let entries = if groups == 1 && passes == 1 { 1 } else { 2 + lf_groups + groups * passes };
-        let mut sections = parse_toc(&mut br, entries)?;
+        let mut sections = parse_toc(&mut br, entries, self.memory)?;
         let start = start + br.bit_pos() / 8;
         let mut end = start;
         for (offset, size) in &mut sections {
@@ -100,10 +106,17 @@ impl Context<'_> {
         } else {
             state.hidden_index = state.hidden_index.wrapping_add(1);
         }
-        let mut decoder =
-            FrameDecoder { context: self, header, dims: &located.dims, state, global: None };
-        let mut planes = decoder.decode_samples(&located.sections)?;
-        decoder.render(&mut planes)?;
+        let decode = |threads| {
+            let dims = &located.dims;
+            let mut decoder =
+                FrameDecoder { context: self, header, dims, state, threads, global: None };
+            self.memory.explain(decoder.decode(&located.sections))
+        };
+        let mut planes = match decode(self.threads) {
+            // How much memory several threads need depends on chance. One thread needs the least.
+            Err(Error::TooLarge) if self.threads > 1 => decode(1)?,
+            result => result?,
+        };
 
         if header.kind == FrameKind::LowFrequency {
             planes.truncate(3);
@@ -118,7 +131,12 @@ impl Context<'_> {
                 return Ok(None);
             }
         }
-        self.transform_colors(header, &mut Arc::make_mut(&mut planes)[..])?;
+        if Arc::get_mut(&mut planes).is_none() {
+            planes = Arc::new(copy_planes(&planes, self.memory)?);
+        }
+        if let Some(planes) = Arc::get_mut(&mut planes) {
+            self.transform_colors(header, planes)?;
+        }
         let image_size = preview.unwrap_or(self.header.size);
         if header.needs_blending() {
             planes = Arc::new(self.blend(header, &planes, state, image_size)?);
@@ -181,15 +199,16 @@ impl Context<'_> {
     ) -> Result<Vec<Plane>> {
         let (w, h) = (size.width, size.height);
         let background = |c: usize, source: usize| match &state.references[source] {
-            None => Ok(Plane::new(w, h)),
+            None => Plane::zeros(w, h, self.memory),
             Some(reference) if reference.before_transform && self.header.xyb_encoded => {
                 invalid("blending with a frame in another colour space")
             }
             Some(reference) => {
-                let mut plane = reference.planes[c].clone();
+                let plane = &reference.planes[c];
                 if plane.w < w || plane.h < h {
                     return invalid("background is too small");
                 }
+                let mut plane = plane.copy(self.memory)?;
                 plane.crop(w, h);
                 Ok(plane)
             }
@@ -216,6 +235,7 @@ impl Context<'_> {
             return Ok(canvas);
         }
         let mut buffers = Buffers::default();
+        let _charge = self.memory.charge(row_cost(planes.len(), width))?;
         for row in 0..height {
             let mut old: Vec<&mut [f32]> =
                 canvas.iter_mut().map(|plane| &mut plane.row_mut(y + row)[x..][..width]).collect();
@@ -249,6 +269,7 @@ struct FrameDecoder<'a> {
     header: &'a FrameHeader,
     dims: &'a FrameDims,
     state: &'a State,
+    threads: usize,
     global: Option<Global>,
 }
 
@@ -266,10 +287,16 @@ struct GroupedChannels<'a> {
     shapes: Vec<ChannelShape>,
     channels: Mutex<&'a mut [Channel]>,
     tree: Option<&'a Tree>,
+    memory: &'a Memory,
 }
 
 impl<'a> GroupedChannels<'a> {
-    fn new(image: &'a mut modular::Image, tree: Option<&'a Tree>, group_dim: usize) -> Self {
+    fn new(
+        image: &'a mut modular::Image,
+        tree: Option<&'a Tree>,
+        group_dim: usize,
+        memory: &'a Memory,
+    ) -> Self {
         let channels = &mut image.channels[..];
         let first = (image.meta..channels.len())
             .find(|&i| channels[i].w.max(channels[i].h) > group_dim)
@@ -279,7 +306,7 @@ impl<'a> GroupedChannels<'a> {
             .iter()
             .map(|c| ChannelShape { w: c.w, h: c.h, hshift: c.hshift, vshift: c.vshift })
             .collect();
-        GroupedChannels { shapes, channels: Mutex::new(channels), tree }
+        GroupedChannels { shapes, channels: Mutex::new(channels), tree, memory }
     }
 
     /// Decodes the part of the channels in the square with the given position and size, for
@@ -314,7 +341,7 @@ impl<'a> GroupedChannels<'a> {
             places.push((i, x, y));
             channels.push(Channel::new(w, h, shape.hshift, shape.vshift));
         }
-        let mut image = modular::Image { channels, meta: 0, bit_depth };
+        let mut image = modular::Image::new(channels, bit_depth, self.memory)?;
         modular::decode(br, &mut image, stream, usize::MAX, self.tree)?
             .undo_transforms(&mut image, 1)?;
         if image.channels.len() != places.len() {
@@ -333,18 +360,26 @@ impl<'a> GroupedChannels<'a> {
 }
 
 impl FrameDecoder<'_> {
+    /// Returns the finished planes, still in the internal colour space.
+    fn decode(&mut self, sections: &[(usize, usize)]) -> Result<Vec<Plane>> {
+        let mut planes = self.decode_samples(sections)?;
+        self.render(&mut planes)?;
+        Ok(planes)
+    }
+
     fn image_bits(&self) -> u32 {
         self.context.header.bit_depth.bits
     }
 
     fn parse_global(&self, br: &mut BitReader) -> Result<Global> {
         let (header, dims) = (self.header, self.dims);
+        let memory = self.context.memory;
         let extra_channels = self.context.header.extra_channels.len();
         let xyb = header.transform == ColorTransform::Xyb;
         let mut patches = None;
         if header.has_flag(FLAG_PATCHES) {
             let size = (dims.blocks.width * 8, dims.blocks.height * 8);
-            let parsed = Patches::parse(br, size, extra_channels, &self.state.references)?;
+            let parsed = Patches::parse(br, size, extra_channels, &self.state.references, memory)?;
             if header.upsampling != 1
                 && header.extra_upsampling.iter().any(|&up| up != header.upsampling)
             {
@@ -353,7 +388,7 @@ impl FrameDecoder<'_> {
             patches = Some(parsed);
         }
         let splines = if header.has_flag(FLAG_SPLINES) {
-            Some(Splines::parse(br, dims.size.width * dims.size.height)?)
+            Some(Splines::parse(br, dims.size.width * dims.size.height, memory)?)
         } else {
             None
         };
@@ -371,7 +406,7 @@ impl FrameDecoder<'_> {
             None
         } else {
             // The colour correlation has the same default for all colour transforms.
-            Some(vardct::Global::parse(br, lf_factors)?)
+            Some(vardct::Global::parse(br, lf_factors, memory)?)
         };
         br.check()?;
 
@@ -381,7 +416,8 @@ impl FrameDecoder<'_> {
         let color_channels = if gray { 1 } else { 3 };
         let tree = if br.bool() {
             let pixels = dims.size.width * dims.size.height;
-            Some(Tree::parse(br, 1024 + pixels * (color_channels + extra_channels) / 16)?)
+            let max_nodes = 1024 + pixels * (color_channels + extra_channels) / 16;
+            Some(Tree::parse(br, max_nodes, memory)?)
         } else {
             None
         };
@@ -404,7 +440,7 @@ impl FrameDecoder<'_> {
             let shift = up.trailing_zeros() as i32 - header.upsampling.trailing_zeros() as i32;
             channels.push(Channel::new(size.width, size.height, shift, shift));
         }
-        let mut image = modular::Image { channels, meta: 0, bit_depth: self.image_bits() };
+        let mut image = modular::Image::new(channels, self.image_bits(), memory)?;
         let modular_header = modular::decode(br, &mut image, 0, dims.group_dim, tree.as_ref())?;
         Ok(Global {
             patches,
@@ -422,7 +458,7 @@ impl FrameDecoder<'_> {
     /// Decodes all sections. Returns the colour planes and the extra channels before filtering.
     fn decode_samples(&mut self, sections: &[(usize, usize)]) -> Result<Vec<Plane>> {
         let (header, dims) = (self.header, self.dims);
-        let threads = self.context.threads;
+        let (threads, memory) = (self.threads, self.context.memory);
         let section = |i: usize| {
             let (start, size) = sections[i];
             self.context.data.get(start..start + size).map(BitReader::new).ok_or(Error::Truncated)
@@ -434,7 +470,8 @@ impl FrameDecoder<'_> {
         let bits = self.image_bits();
 
         // Low frequencies and information about blocks
-        let grouped = GroupedChannels::new(&mut global.image, global.tree.as_ref(), dims.group_dim);
+        let grouped =
+            GroupedChannels::new(&mut global.image, global.tree.as_ref(), dims.group_dim, memory);
         let decode_lf_group = |br: &mut BitReader, i: usize| -> Result<Option<LfGroup>> {
             let mut group = match &global.vardct {
                 Some(vardct) => Some(LfGroup::parse_lf(
@@ -445,6 +482,7 @@ impl FrameDecoder<'_> {
                     vardct,
                     global.tree.as_ref(),
                     !header.has_flag(FLAG_USE_LF_FRAME),
+                    memory,
                 )?),
                 None => None,
             };
@@ -454,11 +492,13 @@ impl FrameDecoder<'_> {
             grouped.decode(br, stream, position, side, (3, 1000), bits)?;
             if let Some(group) = &mut group {
                 let stream = 1 + 2 * num_lf_groups + i;
-                group.parse_metadata(br, stream, header, global.tree.as_ref())?;
+                group.parse_metadata(br, stream, header, global.tree.as_ref(), memory)?;
             }
             br.check()?;
             Ok(group)
         };
+        // The groups move through several lists.
+        let _lf_groups = memory.list::<[LfGroup; 4]>(num_lf_groups)?;
         let lf_groups: Vec<Option<LfGroup>> = if single {
             vec![decode_lf_group(&mut first, 0)?]
         } else {
@@ -481,15 +521,17 @@ impl FrameDecoder<'_> {
                 if frame.iter().any(|plane| (plane.w, plane.h) != size) {
                     return invalid("size of the low frequency frame");
                 }
-                lf.planes = [0, 1, 2].map(|c| frame[c].data.clone());
+                for (out, plane) in lf.planes.iter_mut().zip(&**frame) {
+                    *out = plane.data.copy(memory)?;
+                }
                 lf.widths = [size.0; 3];
             } else {
-                lf = LfImage::new(header, dims);
+                lf = LfImage::new(header, dims, memory)?;
                 for group in &mut lf_groups {
                     group.store_lf(vardct, header, &mut lf);
                 }
                 if !header.has_flag(FLAG_SKIP_LF_SMOOTHING) {
-                    lf.smooth(vardct, header.chroma_shift != [(0, 0); 3]);
+                    lf.smooth(vardct, header.chroma_shift != [(0, 0); 3], memory)?;
                 }
             }
             let used = lf_groups.iter().fold(0, |used, group| used | group.used_strategies());
@@ -500,19 +542,19 @@ impl FrameDecoder<'_> {
                 separate = section(1 + num_lf_groups)?;
                 &mut separate
             };
-            hf = Some(HfGlobal::parse(br, header, dims, vardct, global.tree.as_ref(), used)?);
+            let tree = global.tree.as_ref();
+            hf = Some(HfGlobal::parse(br, header, dims, vardct, tree, used, memory)?);
         }
 
         // High frequencies
         let shifts = header.chroma_shift;
-        let mut planes = [0, 1, 2].map(|c| {
-            if header.modular {
-                Plane::default()
-            } else {
-                let (x, y) = shifts[c];
-                Plane::new((dims.blocks.width * 8) >> x, (dims.blocks.height * 8) >> y)
+        let mut planes = <[Plane; 3]>::default();
+        if !header.modular {
+            for (plane, (x, y)) in planes.iter_mut().zip(shifts) {
+                let (w, h) = ((dims.blocks.width * 8) >> x, (dims.blocks.height * 8) >> y);
+                *plane = Plane::zeros(w, h, memory)?;
             }
-        });
+        }
         let decode_group = |readers: &mut [BitReader],
                             i: usize,
                             mut targets: [Vec<&mut [f32]>; 3]| {
@@ -524,6 +566,7 @@ impl FrameDecoder<'_> {
                     hf,
                     lf: &lf,
                     quant_biases: self.context.header.opsin.quant_biases,
+                    memory,
                 };
                 let lf_group = &lf_groups[gy / 8 * dims.lf_groups.width + gx / 8];
                 decoder.decode(readers, gx * 32, gy * 32, lf_group, &mut targets)?;
@@ -537,7 +580,8 @@ impl FrameDecoder<'_> {
             }
             Ok(())
         };
-        let targets = split_into_groups(&mut planes, num_groups, dims.groups.width, shifts);
+        let (targets, _targets) =
+            split_into_groups(&mut planes, num_groups, dims.groups.width, shifts, memory)?;
         if single {
             let mut readers = [first];
             for (i, targets) in targets.into_iter().enumerate() {
@@ -567,15 +611,13 @@ impl FrameDecoder<'_> {
             }
         }
         for (channel, info) in extra.into_iter().zip(&self.context.header.extra_channels) {
-            out.push(to_plane(&channel, info.bit_depth)?);
+            out.push(to_plane(channel, info.bit_depth, memory)?);
         }
 
         if header.filter.epf_iterations > 0 {
             let width = dims.blocks.width;
-            let mut values = vec![
-                -1.171_572_9 / header.filter.epf_sigma_for_modular;
-                width * dims.blocks.height
-            ];
+            let mut values = memory.zeros(width * dims.blocks.height)?;
+            values.fill(-1.171_572_9 / header.filter.epf_sigma_for_modular);
             if let Some(vardct) = &global.vardct {
                 for group in &lf_groups {
                     group.store_sigma(&header.filter, vardct, &mut values, width);
@@ -589,26 +631,28 @@ impl FrameDecoder<'_> {
 
     /// Converts the colour channels of a frame in Modular mode.
     fn modular_colors(&self, channels: Vec<Channel>, factors: [f32; 3]) -> Result<Vec<Plane>> {
+        let memory = self.context.memory;
         if self.header.transform == ColorTransform::Xyb {
             let [y, x, b] = &channels[..] else { return invalid("number of colour channels") };
             if y.data.len() != b.data.len() {
                 return invalid("colour channels of different sizes");
             }
-            let scale = |channel: &Channel, factor: f32| Plane {
-                w: channel.w,
-                h: channel.h,
-                data: channel.data.iter().map(|&v| v as f32 * factor).collect(),
+            let scale = |channel: &Channel, factor: f32| -> Result<Plane> {
+                let data = memory.collect(channel.data.iter().map(|&v| v as f32 * factor))?;
+                Ok(Plane { w: channel.w, h: channel.h, data })
             };
-            let mut blue = scale(b, 1.0);
+            let mut blue = scale(b, 1.0)?;
             for ((out, &b), &y) in blue.data.iter_mut().zip(&b.data).zip(&y.data) {
                 *out = b.wrapping_add(y) as f32 * factors[2];
             }
-            return Ok(vec![scale(x, factors[0]), scale(y, factors[1]), blue]);
+            return Ok(vec![scale(x, factors[0])?, scale(y, factors[1])?, blue]);
         }
         let depth = self.context.header.bit_depth;
-        let mut planes = channels.iter().map(|c| to_plane(c, depth)).collect::<Result<Vec<_>>>()?;
+        let to_plane = |channel| to_plane(channel, depth, memory);
+        let mut planes = channels.into_iter().map(to_plane).collect::<Result<Vec<_>>>()?;
         if planes.len() == 1 {
-            planes = vec![planes[0].clone(), planes[0].clone(), planes.remove(0)];
+            planes.push(planes[0].copy(memory)?);
+            planes.push(planes[0].copy(memory)?);
         }
         Ok(planes)
     }
@@ -616,15 +660,15 @@ impl FrameDecoder<'_> {
     /// Applies filters and everything else that happens in the internal colour space.
     fn render(&mut self, planes: &mut Vec<Plane>) -> Result<()> {
         let (header, dims) = (self.header, self.dims);
-        let threads = self.context.threads;
+        let (threads, memory) = (self.threads, self.context.memory);
         let Some(global) = &self.global else { return Ok(()) };
         let mut extra = planes.split_off(3);
         for (plane, (x, y)) in planes.iter_mut().zip(header.chroma_shift) {
             if x != 0 {
-                *plane = filter::upsample_horizontal(plane, dims.size.width);
+                *plane = filter::upsample_horizontal(plane, dims.size.width, memory)?;
             }
             if y != 0 {
-                *plane = filter::upsample_vertical(plane, dims.size.height);
+                *plane = filter::upsample_vertical(plane, dims.size.height, memory)?;
             }
         }
         let Some(colors) = planes.first_chunk_mut::<3>() else { return Ok(()) };
@@ -632,10 +676,10 @@ impl FrameDecoder<'_> {
             return invalid("size of a colour channel");
         }
         if let Some(weights) = &header.filter.gaborish {
-            filter::gaborish(colors, weights, threads);
+            filter::gaborish(colors, weights, threads, memory)?;
         }
         if let Some(sigma) = &global.sigma {
-            filter::edge_preserving(colors, &header.filter, sigma, threads);
+            filter::edge_preserving(colors, &header.filter, sigma, threads, memory)?;
         }
 
         let factor = header.upsampling;
@@ -645,68 +689,86 @@ impl FrameDecoder<'_> {
         if !late {
             for (plane, &up) in extra.iter_mut().zip(&header.extra_upsampling) {
                 if up != 1 {
-                    *plane = upsample(plane, up as usize, weights, full, threads);
+                    *plane = upsample(plane, up as usize, weights, full, threads, memory)?;
                 }
             }
         }
         planes.append(&mut extra);
         if let Some(patches) = &global.patches {
-            patches.draw(planes, &self.context.header.extra_channels, &self.state.references);
+            let channels = &self.context.header.extra_channels;
+            patches.draw(planes, channels, &self.state.references, memory)?;
         }
         let correlation =
             global.vardct.as_ref().map_or(ColorCorrelation::DEFAULT, |g| g.correlation.clone());
         if let (Some(splines), Some(colors)) = (&global.splines, planes.first_chunk_mut::<3>()) {
-            splines.draw(colors, &correlation, full.0 * full.1, threads)?;
+            splines.draw(colors, &correlation, full.0 * full.1, threads, memory)?;
         }
         if factor != 1 {
             let count = if late { planes.len() } else { 3 };
             for plane in &mut planes[..count] {
-                *plane = upsample(plane, factor as usize, weights, full, threads);
+                *plane = upsample(plane, factor as usize, weights, full, threads, memory)?;
             }
         }
         if let (Some(noise), Some(colors)) = (&global.noise, planes.first_chunk_mut::<3>()) {
             let frame = (self.state.visible_index, self.state.hidden_index);
-            noise.add(colors, dims.group_dim, frame, &correlation, threads);
+            noise.add(colors, dims.group_dim, frame, &correlation, threads, memory)?;
         }
         Ok(())
     }
 }
 
-/// Splits the planes into the rows of each group.
-fn split_into_groups(
-    planes: &mut [Plane; 3],
+/// The rows of a group in each of the three planes.
+type GroupRows<'a> = [Vec<&'a mut [f32]>; 3];
+
+/// Splits the planes into the rows of each group. The lists use the memory of the charge.
+fn split_into_groups<'a>(
+    planes: &'a mut [Plane; 3],
     count: usize,
     columns: usize,
     shifts: [(u32, u32); 3],
-) -> Vec<[Vec<&mut [f32]>; 3]> {
-    let mut groups: Vec<[Vec<&mut [f32]>; 3]> = (0..count).map(|_| Default::default()).collect();
+    memory: &Memory,
+) -> Result<(Vec<GroupRows<'a>>, Charge)> {
+    // The caller makes another list.
+    let mut charge = memory.list::<[(usize, GroupRows); 2]>(count)?;
+    let mut groups: Vec<GroupRows> = (0..count).map(|_| Default::default()).collect();
     for (c, (plane, (shift_x, shift_y))) in planes.iter_mut().zip(shifts).enumerate() {
         if plane.w == 0 {
             continue;
         }
+        let (w, h) = (256 >> shift_x, 256 >> shift_y);
+        charge.grow(plane.w.div_ceil(w) * plane.h * size_of::<&mut [f32]>())?;
+        for (i, group) in groups.iter_mut().enumerate() {
+            let rows = plane.h.saturating_sub(i / columns * h).min(h);
+            group[c].reserve_exact(rows);
+        }
         for (y, row) in plane.data.chunks_exact_mut(plane.w).enumerate() {
-            let first = y / (256 >> shift_y) * columns;
-            for (x, piece) in row.chunks_mut(256 >> shift_x).enumerate() {
+            let first = y / h * columns;
+            for (x, piece) in row.chunks_mut(w).enumerate() {
                 if let Some(group) = groups.get_mut(first + x) {
                     group[c].push(piece);
                 }
             }
         }
     }
-    groups
+    Ok((groups, charge))
+}
+
+fn copy_planes(planes: &[Plane], memory: &Memory) -> Result<Vec<Plane>> {
+    planes.iter().map(|plane| plane.copy(memory)).collect()
 }
 
 /// Converts integers to the sample values they stand for.
-fn to_plane(channel: &Channel, depth: BitDepth) -> Result<Plane> {
+fn to_plane(channel: Channel, depth: BitDepth, memory: &Memory) -> Result<Plane> {
+    let samples = channel.data.iter();
     let data = if depth.is_float() {
-        channel.data.iter().map(|&bits| int_to_float(bits as u32, depth)).collect()
+        memory.collect(samples.map(|&bits| int_to_float(bits as u32, depth)))?
     } else {
         let factor = 1.0 / ((1u64 << depth.bits) - 1) as f64;
         if depth.bits < 23 {
             let factor = factor as f32;
-            channel.data.iter().map(|&v| v as f32 * factor).collect()
+            memory.collect(samples.map(|&v| v as f32 * factor))?
         } else {
-            channel.data.iter().map(|&v| (f64::from(v) * factor) as f32).collect()
+            memory.collect(samples.map(|&v| (f64::from(v) * factor) as f32))?
         }
     };
     Ok(Plane { w: channel.w, h: channel.h, data })

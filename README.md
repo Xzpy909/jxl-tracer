@@ -19,6 +19,18 @@ let rgba: Vec<u8> = frame.to_rgba8();
 
 `Decoder` reads the properties of an image without decoding it, and decodes animations one frame at a time. Frames have floating point samples; `to_rgba8`, `to_rgba16` and `to_rgba_f32` convert them to common layouts. `cargo run --release --example jxl2pam -- in.jxl out.pam` converts a file.
 
+### Untrusted files
+
+A tiny file can describe a huge image. `Options` therefore has two limits: `max_samples` for the size of the image and `max_memory` for the number of bytes in use at the same time during decoding. Files that need more give `Error::TooLarge`. Without a value for `max_memory`, it follows from `max_samples`: 16 bytes for each sample, plus 64 MiB.
+
+```rust
+let mut options = jxl_tracer::Options::default();
+options.max_memory = 512 << 20;
+let mut decoder = jxl_tracer::Decoder::with_options(&data, options)?;
+```
+
+The limit covers everything that depends on the file, such as frames that later ones refer to. It leaves out the file itself, frames that the decoder has already returned, and a few megabytes for threads and constant tables. The tests check it by counting what is really allocated.
+
 ### What is supported
 
 - Files with and without the container format

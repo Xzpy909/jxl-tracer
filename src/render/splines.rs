@@ -4,6 +4,7 @@ use super::{tasks3, Plane};
 use crate::bits::{unpack_signed, BitReader};
 use crate::entropy::Code;
 use crate::error::{invalid, Error, Result};
+use crate::memory::{Buffer, Memory};
 use crate::par;
 use crate::vardct::ColorCorrelation;
 use std::f32::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
@@ -19,7 +20,7 @@ type Point = (f32, f32);
 struct Quantised {
     start: (i64, i64),
     /// Second-order differences of the control points.
-    points: Vec<(i64, i64)>,
+    points: Buffer<(i64, i64)>,
     /// Coefficients of the three colour channels and of the thickness.
     dct: [[i32; 32]; 4],
 }
@@ -27,7 +28,7 @@ struct Quantised {
 #[derive(Debug)]
 pub(crate) struct Splines {
     quant_adjust: i32,
-    splines: Vec<Quantised>,
+    splines: Buffer<Quantised>,
 }
 
 /// A dot of a spline.
@@ -41,8 +42,8 @@ struct Segment {
 }
 
 impl Splines {
-    pub(crate) fn parse(br: &mut BitReader, pixels: usize) -> Result<Self> {
-        let code = Code::parse(br, CONTEXTS)?;
+    pub(crate) fn parse(br: &mut BitReader, pixels: usize, memory: &Memory) -> Result<Self> {
+        let code = Code::parse(br, CONTEXTS, memory)?;
         let mut reader = code.reader(br, 0);
         let max_points = (pixels / 2).min(1 << 20);
         let count = reader.read(br, 2) as usize;
@@ -50,7 +51,7 @@ impl Splines {
             return invalid("too many splines");
         }
         let count = count + 1;
-        let mut starts = Vec::new();
+        let mut starts = memory.empty();
         let mut last = (0, 0);
         for i in 0..count {
             br.check()?;
@@ -61,19 +62,19 @@ impl Splines {
                 (last.0 + i64::from(unpack_signed(x)), last.1 + i64::from(unpack_signed(y)))
             };
             check_position(last)?;
-            starts.push(last);
+            starts.push(last)?;
         }
         let quant_adjust = unpack_signed(reader.read(br, 0));
         let mut total = count;
-        let mut splines = Vec::new();
-        for start in starts {
+        let mut splines = memory.empty();
+        for &start in &starts {
             br.check()?;
             let count = reader.read(br, 3) as usize;
             total = total.saturating_add(count);
             if total > max_points {
                 return invalid("too many control points");
             }
-            let mut points = Vec::new();
+            let mut points = memory.empty();
             for _ in 0..count {
                 br.check()?;
                 let x = i64::from(unpack_signed(reader.read(br, 4)));
@@ -81,13 +82,13 @@ impl Splines {
                 if x.abs().max(y.abs()) >= 1 << 30 {
                     return invalid("spline position");
                 }
-                points.push((x, y));
+                points.push((x, y))?;
             }
             let mut dct = [[0; 32]; 4];
             for value in dct.iter_mut().flatten() {
                 *value = unpack_signed(reader.read(br, 5));
             }
-            splines.push(Quantised { start, points, dct });
+            splines.push(Quantised { start, points, dct })?;
         }
         br.check()?;
         reader.finish()?;
@@ -101,8 +102,9 @@ impl Splines {
         correlation: &ColorCorrelation,
         pixels: usize,
         threads: usize,
+        memory: &Memory,
     ) -> Result<()> {
-        let segments = self.segments(correlation, pixels)?;
+        let segments = self.segments(correlation, pixels, memory)?;
         let (w, h) = (planes[0].w, planes[0].h);
         if w == 0 {
             return Ok(());
@@ -122,20 +124,26 @@ impl Splines {
         Ok(())
     }
 
-    fn segments(&self, correlation: &ColorCorrelation, pixels: usize) -> Result<Vec<Segment>> {
+    fn segments(
+        &self,
+        correlation: &ColorCorrelation,
+        pixels: usize,
+        memory: &Memory,
+    ) -> Result<Buffer<Segment>> {
         let pixels = pixels as u64;
         let limit = (1024 * pixels + (1 << 32)).min(1 << 42);
         let mut area = 0u64;
-        let mut segments = Vec::new();
-        let mut splines = Vec::new();
+        let mut segments = memory.empty();
+        let mut splines = memory.empty();
         for spline in &self.splines {
-            splines.push(spline.dequantise(self.quant_adjust, correlation, limit, &mut area)?);
+            let adjust = self.quant_adjust;
+            splines.push(spline.dequantise(adjust, correlation, limit, &mut area, memory)?)?;
         }
         if area > (8 * pixels + (1 << 25)).min(1 << 30) {
             return Err(Error::Unsupported("very long or thick splines"));
         }
-        for (points, dct) in splines {
-            let points = equally_spaced(&interpolate(&points));
+        for (points, dct) in &splines {
+            let points = equally_spaced(&interpolate(points, memory)?, memory)?;
             let length = points.len() as f32 - 2.0 + points[points.len() - 1].1;
             if length <= 0.0 {
                 continue;
@@ -144,7 +152,9 @@ impl Splines {
                 let position = 31.0 * (i as f32 / length).min(1.0);
                 let color = [0, 1, 2].map(|c| evaluate(&dct[c], position));
                 let sigma = evaluate(&dct[3], position);
-                segments.extend(Segment::new(point, multiplier, color, sigma));
+                if let Some(segment) = Segment::new(point, multiplier, color, sigma) {
+                    segments.push(segment)?;
+                }
             }
         }
         Ok(segments)
@@ -166,10 +176,12 @@ impl Quantised {
         correlation: &ColorCorrelation,
         limit: u64,
         area: &mut u64,
-    ) -> Result<(Vec<Point>, [Dct; 4])> {
+        memory: &Memory,
+    ) -> Result<(Buffer<Point>, [Dct; 4])> {
         let mut position = self.start;
         let mut delta = (0, 0);
-        let mut points = vec![(position.0 as f32, position.1 as f32)];
+        let mut points = memory.empty();
+        points.push((position.0 as f32, position.1 as f32))?;
         let mut length = 0u64;
         for &(x, y) in &self.points {
             delta = (delta.0 + x, delta.1 + y);
@@ -180,7 +192,7 @@ impl Quantised {
             if delta == (0, 0) {
                 return invalid("repeated control point of a spline");
             }
-            points.push((position.0 as f32, position.1 as f32));
+            points.push((position.0 as f32, position.1 as f32))?;
         }
         if length > limit {
             return invalid("spline is too long");
@@ -234,48 +246,50 @@ fn distance(a: Point, b: Point) -> f32 {
 }
 
 /// Turns control points into a centripetal Catmull-Rom spline.
-fn interpolate(points: &[Point]) -> Vec<Point> {
+fn interpolate(points: &[Point], memory: &Memory) -> Result<Buffer<Point>> {
     const STEPS: usize = 16;
     let n = points.len();
     if n < 2 {
-        return points.to_vec();
+        return memory.collect(points.iter().copied());
     }
-    let mut extended = vec![mix(points[0], points[1], -1.0)];
-    extended.extend_from_slice(points);
-    extended.push(mix(points[n - 1], points[n - 2], -1.0));
-    let mut out = Vec::new();
+    let mut extended = memory.empty();
+    extended.push(mix(points[0], points[1], -1.0))?;
+    extended.extend_from_slice(points)?;
+    extended.push(mix(points[n - 1], points[n - 2], -1.0))?;
+    let mut out = memory.empty();
     for p in extended.windows(4) {
-        out.push(p[1]);
+        out.push(p[1])?;
         let d = [0, 1, 2].map(|k| distance(p[k], p[k + 1]).sqrt());
         let t = [0.0, d[0], d[0] + d[1]];
         for i in 1..STEPS {
             let position = d[0] + i as f32 / STEPS as f32 * d[1];
             let a = [0, 1, 2].map(|k| mix(p[k], p[k + 1], (position - t[k]) / d[k]));
             let b = [0, 1].map(|k| mix(a[k], a[k + 1], (position - t[k]) / (d[k] + d[k + 1])));
-            out.push(mix(b[0], b[1], (position - t[1]) / d[1]));
+            out.push(mix(b[0], b[1], (position - t[1]) / d[1]))?;
         }
     }
-    out.push(points[n - 1]);
-    out
+    out.push(points[n - 1])?;
+    Ok(out)
 }
 
 /// Finds points at a distance of 1 along a line. Each comes with the length it stands for.
-fn equally_spaced(points: &[Point]) -> Vec<(Point, f32)> {
+fn equally_spaced(points: &[Point], memory: &Memory) -> Result<Buffer<(Point, f32)>> {
     let mut current = points[0];
-    let mut out = vec![(current, 1.0)];
+    let mut out = memory.empty();
+    out.push((current, 1.0))?;
     let mut next = 0;
     loop {
         let mut previous = current;
         let mut length = 0.0;
         loop {
             let Some(&point) = points.get(next) else {
-                out.push((previous, length));
-                return out;
+                out.push((previous, length))?;
+                return Ok(out);
             };
             let step = distance(previous, point);
             if length + step >= 1.0 {
                 current = mix(previous, point, (1.0 - length) / step);
-                out.push((current, 1.0));
+                out.push((current, 1.0))?;
                 break;
             }
             length += step;

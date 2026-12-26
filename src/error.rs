@@ -12,7 +12,7 @@ pub enum Error {
     Invalid(&'static str),
     /// The data uses something this decoder does not support.
     Unsupported(&'static str),
-    /// The image is larger than the limit in [`crate::Options`].
+    /// The image is larger, or needs more memory, than [`crate::Options`] allows.
     TooLarge,
     /// The samples or options passed to the encoder make no sense.
     InvalidInput(&'static str),
@@ -26,7 +26,7 @@ impl fmt::Display for Error {
             Error::Invalid(what) => write!(f, "invalid JPEG XL data: {what}"),
             Error::Unsupported(what) => write!(f, "unsupported JPEG XL feature: {what}"),
             Error::InvalidInput(what) => write!(f, "invalid input for the encoder: {what}"),
-            Error::TooLarge => f.write_str("the image is larger than the configured limit"),
+            Error::TooLarge => f.write_str("the image exceeds the configured limits"),
         }
     }
 }
