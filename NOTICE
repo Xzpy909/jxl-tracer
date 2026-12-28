@@ -1,0 +1,14 @@
+jxl-tracer
+Copyright (c) 2026 xzpy
+
+jxl-tracer is available under either the MIT licence (LICENSE-MIT) or the
+Apache License 2.0 (LICENSE-APACHE), at your option, except for the parts that
+come from libjxl.
+
+libjxl
+Copyright (c) the JPEG XL Project Authors.
+https://github.com/libjxl/libjxl
+
+libjxl, the reference implementation of JPEG XL, served as the description of
+the format. Constant tables and algorithms of the decoder and the encoder come
+from there. They are under the BSD 3-clause licence in LICENSE-libjxl.

@@ -114,3 +114,5 @@ Lossy sizes are for equal quality as measured by SSIMULACRA 2; Butteraugli gives
 The final text of the JPEG XL standard is not freely available, so [libjxl](https://github.com/libjxl/libjxl), the reference implementation, served as the description of the format. Constant tables and algorithms come from there. libjxl is under the BSD 3-clause licence in [LICENSE-libjxl](LICENSE-libjxl), which has to accompany copies of this library.
 
 Everything else is available under either the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
+
+[NOTICE](NOTICE) names the project, its copyright holder and the sources it uses. Please pass it on with copies of this library.
